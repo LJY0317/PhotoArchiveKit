@@ -24,6 +24,15 @@ require_no_private_path() {
   fi
 }
 
+require_no_match() {
+  local pattern="$1"
+  shift
+  if grep -Eq "$pattern" "$@"; then
+    printf 'Unexpected pattern in agent output: %s\n' "$pattern" >&2
+    exit 1
+  fi
+}
+
 require_failure() {
   local exit_code=0
   "$cli" "$@" > "$fixture/stdout" 2> "$fixture/stderr" || exit_code=$?
@@ -75,4 +84,95 @@ require_failure root disable --json --agent-json --catalog "$catalog" "$root_id"
 "$cli" root list --agent-json --catalog "$catalog" | require_field 0.state active
 "$cli" root remove --agent-json --catalog "$catalog" "$root_id" | require_field mediaFilesModified false
 
-printf 'CLI privacy and root command checks passed.\n'
+
+diag_catalog="$fixture/diagnostics.sqlite"
+missing_catalog="$fixture/missing-catalog.sqlite"
+"$cli" doctor --agent-json --catalog "$missing_catalog" > "$fixture/doctor.json"
+require_no_private_path "$fixture/doctor.json"
+require_field scanDiagnostics.catalogState missing < "$fixture/doctor.json"
+test ! -e "$missing_catalog"
+require_field productionDriveApplyAvailable false < "$fixture/doctor.json"
+require_failure doctor --agent-json --invalid="$root"
+require_no_private_path "$fixture/stdout" "$fixture/stderr"
+
+printf '%s' 'synthetic invalid photo' > "$root/synthetic-private-media.jpg"
+"$cli" scan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" > "$fixture/summary.json"
+require_field command scan < "$fixture/summary.json"
+require_field summary.resourceCount 1 < "$fixture/summary.json"
+require_field reasonCounts.metadata_probe_failed 1 < "$fixture/summary.json"
+require_no_private_path "$fixture/summary.json"
+require_no_match 'synthetic-private-media[.]jpg' "$fixture/summary.json"
+require_no_match '"(resources|livePhotos|exactDuplicateGroups|sessionID)"' "$fixture/summary.json"
+
+"$cli" doctor --agent-json --catalog "$diag_catalog" > "$fixture/doctor.json"
+require_field scanDiagnostics.catalogState observed < "$fixture/doctor.json"
+require_field scanDiagnostics.latest.summary.resourceCount 1 < "$fixture/doctor.json"
+require_field scanDiagnostics.candidates.0.code metadata_probe_failed < "$fixture/doctor.json"
+require_field scanDiagnostics.candidates.0.alsoObservedInPreviousComparableScan false < "$fixture/doctor.json"
+require_no_private_path "$fixture/doctor.json"
+require_no_match 'synthetic-private-media|diagnostics[.]sqlite|"scope"|"sessionID"' "$fixture/doctor.json"
+if plutil -extract scanDiagnostics.previousComparable json -o - "$fixture/doctor.json" >/dev/null 2>&1; then
+  echo 'First observation must not have a comparison' >&2; exit 1
+fi
+
+"$cli" plan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" > "$fixture/plan-summary.json"
+require_field command plan < "$fixture/plan-summary.json"
+require_no_match '"items"' "$fixture/plan-summary.json"
+"$cli" doctor --agent-json --catalog "$diag_catalog" > "$fixture/doctor.json"
+require_field scanDiagnostics.previousComparable.summary.resourceCount 1 < "$fixture/doctor.json"
+require_field scanDiagnostics.delta.resourceCount 0 < "$fixture/doctor.json"
+require_field scanDiagnostics.candidates.0.alsoObservedInPreviousComparableScan true < "$fixture/doctor.json"
+
+"$cli" scan --fresh --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" >/dev/null
+"$cli" doctor --agent-json --catalog "$diag_catalog" > "$fixture/doctor.json"
+require_field scanDiagnostics.latest.metadataCacheEnabled false < "$fixture/doctor.json"
+if plutil -extract scanDiagnostics.previousComparable json -o - "$fixture/doctor.json" >/dev/null 2>&1; then
+  echo 'Fresh and cached scans must not be compared' >&2; exit 1
+fi
+
+"$cli" organize-plan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" > "$fixture/organize-summary.json"
+require_field command organize-plan < "$fixture/organize-summary.json"
+require_no_match '"items"' "$fixture/organize-summary.json"
+mkdir "$fixture/archive-destination"
+"$cli" root init --apply --agent-json "$fixture/archive-destination" >/dev/null
+"$cli" archive-plan --agent-json --summary --no-progress --catalog "$diag_catalog" --to "$fixture/archive-destination" --output "$fixture/plan.json" "$root" > "$fixture/archive-summary.json"
+require_field command archive-plan < "$fixture/archive-summary.json"
+plutil -extract durationMilliseconds raw -o - "$fixture/archive-summary.json" >/dev/null
+plutil -extract peakProcessRSSMiB raw -o - "$fixture/archive-summary.json" >/dev/null
+test -s "$fixture/plan.json"
+require_no_match '"items"' "$fixture/archive-summary.json"
+require_failure scan --summary --catalog "$diag_catalog" "$root"
+require_failure quarantine --summary --agent-json --catalog "$diag_catalog" "$root"
+
+# All mutations below concern disposable synthetic diagnostics, never media or real catalogs.
+sqlite3 "$diag_catalog" "UPDATE scan_observations SET observed_at=0"
+"$cli" doctor --agent-json --catalog "$diag_catalog" | require_field scanDiagnostics.catalogState not_observed
+"$cli" scan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" >/dev/null
+test "$(sqlite3 "$diag_catalog" 'SELECT count(*) FROM scan_observations')" = 1
+sqlite3 "$diag_catalog" "
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<70)
+INSERT INTO scan_sessions(id, started_at, completed_at, status, root_count)
+SELECT printf('synthetic-observation-%03d',i),0,0,'complete',1 FROM n;
+INSERT INTO scan_observations(session_id, observed_at, scope, payload)
+SELECT s.id, o.observed_at-1, o.scope, o.payload
+FROM scan_sessions s CROSS JOIN scan_observations o WHERE s.id LIKE 'synthetic-observation-%';"
+"$cli" scan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" >/dev/null
+test "$(sqlite3 "$diag_catalog" 'SELECT count(*) FROM scan_observations')" = 64
+test "$(sqlite3 "$diag_catalog" "SELECT count(*) FROM scan_sessions WHERE id LIKE 'synthetic-observation-%'")" = 70
+
+sqlite3 "$diag_catalog" "INSERT INTO scan_sessions(id, started_at, completed_at, status, root_count)
+VALUES ('synthetic-failed-session', strftime('%s','now')+1, strftime('%s','now')+1, 'failed', 1)"
+"$cli" doctor --agent-json --catalog "$diag_catalog" > "$fixture/doctor.json"
+require_field scanDiagnostics.latestRecordedSessionStatus failed < "$fixture/doctor.json"
+require_field scanDiagnostics.candidates.1.code latest_scan_not_completed < "$fixture/doctor.json"
+
+# An injected local-only key cannot cross the agent output boundary.
+sqlite3 "$diag_catalog" "UPDATE scan_observations SET payload=CAST(replace(CAST(payload AS TEXT),'metadata_probe_failed','synthetic-private-folder') AS BLOB)"
+"$cli" doctor --agent-json --catalog "$diag_catalog" > "$fixture/doctor.json"
+require_field scanDiagnostics.catalogState unavailable < "$fixture/doctor.json"
+require_no_private_path "$fixture/doctor.json"
+sqlite3 "$diag_catalog" 'DROP TABLE scan_observations'
+"$cli" doctor --agent-json --catalog "$diag_catalog" | require_field scanDiagnostics.catalogState not_observed
+test "$(sqlite3 "$diag_catalog" "SELECT count(*) FROM sqlite_master WHERE name='scan_observations'")" = 0
+
+printf 'CLI privacy, root, aggregate diagnostics and retention checks passed.\n'

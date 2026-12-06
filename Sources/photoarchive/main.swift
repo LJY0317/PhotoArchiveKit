@@ -48,7 +48,7 @@ struct PhotoArchiveCLI {
             case "settings":
                 try runSettings(arguments)
             case "doctor":
-                runDoctor()
+                try runDoctor(arguments)
             case "version", "--version", "-v":
                 print("PhotoArchiveKit \(version)")
             case "help", "--help", "-h":
@@ -728,8 +728,10 @@ struct PhotoArchiveCLI {
     }
 
     private static func runScan(_ arguments: [String], mode: WorkflowMode) async throws {
+        let invocationStart = ProcessInfo.processInfo.systemUptime
         var catalogURL = PhotoArchivePaths.defaultCatalogURL
         var outputOptions = JSONOutputOptions()
+        var summaryOnly = false
         var computeExactDuplicates = true
         var reuseMetadataCache = true
         var reuseExactHashCache = true
@@ -760,6 +762,8 @@ struct PhotoArchiveCLI {
                 catalogURL = fileURL(try value(after: argument, at: &index, in: arguments))
             case "--json", "--agent-json":
                 outputOptions.consume(argument)
+            case "--summary":
+                summaryOnly = true
             case "--no-exact-duplicates":
                 computeExactDuplicates = false
             case "--fresh":
@@ -942,6 +946,10 @@ struct PhotoArchiveCLI {
             throw CLIError("archive-coverage requires exact duplicate comparison.")
         }
         try outputOptions.validate()
+        if summaryOnly && (outputOptions.mode != .agentJSON ||
+            ![.scan, .plan, .archivePlan, .organizePlan].contains(mode)) {
+            throw CLIError("--summary requires --agent-json and scan, plan, archive-plan, or organize-plan.")
+        }
         if mode == .quarantine && forceSystemTrash && quarantineTargetURL != nil {
             throw CLIError("Use either --trash or --to PATH, not both.")
         }
@@ -1022,6 +1030,11 @@ struct PhotoArchiveCLI {
 
         if mode == .plan {
             let plan = ReconciliationPlanner.makePlan(from: report)
+            if summaryOnly {
+                try printJSON(AgentSummary(command: "plan", summary: plan.summary,
+                    reasonCounts: Self.countCodes(plan.items.map { $0.reason.rawValue }), startedAt: invocationStart))
+                return
+            }
             try outputOptions.write(
                 json: { try printJSON(plan) },
                 agentJSON: { try printJSON(AgentSafeReconciliationPlan(plan: plan)) },
@@ -1071,6 +1084,11 @@ struct PhotoArchiveCLI {
             let plan = singletonLeafOnly
                 ? OrganizationPlanner.cleanSingletonLeafPlan(from: basePlan, report: report)
                 : basePlan
+            if summaryOnly {
+                try printJSON(AgentSummary(command: "organize-plan", summary: plan.summary,
+                    reasonCounts: Self.countCodes(plan.items.map { $0.reason.rawValue }), startedAt: invocationStart))
+                return
+            }
             try outputOptions.write(
                 json: { try printJSON(plan) },
                 agentJSON: { try printJSON(AgentSafeOrganizationPlan(plan: plan)) },
@@ -1094,6 +1112,11 @@ struct PhotoArchiveCLI {
                 destinationURL: archiveDestinationURL
             )
             try ArchivePlanStore.write(plan, to: archivePlanOutputURL)
+            if summaryOnly {
+                try printJSON(AgentSummary(command: "archive-plan", summary: plan.summary,
+                    reasonCounts: Self.countCodes(plan.items.map { $0.reason.rawValue }), startedAt: invocationStart))
+                return
+            }
             try outputOptions.write(
                 json: { try printJSON(plan) },
                 agentJSON: { try printJSON(AgentSafeArchivePlan(plan: plan)) },
@@ -1168,7 +1191,10 @@ struct PhotoArchiveCLI {
             return
         }
 
-        if outputOptions.mode == .agentJSON {
+        if summaryOnly {
+            try printJSON(AgentSummary(command: "scan", summary: report.summary,
+                reasonCounts: ScanObservation.countWarnings(report.warnings), startedAt: invocationStart))
+        } else if outputOptions.mode == .agentJSON {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             let data = try encoder.encode(AgentSafeScanReport(report: report))
@@ -1182,6 +1208,33 @@ struct PhotoArchiveCLI {
         } else {
             printHumanReport(report)
         }
+    }
+
+    private struct AgentSummary<Summary: Encodable>: Encodable {
+        let schemaVersion = 1
+        let privacyMode = "agent_safe"
+        let command: String
+        let summary: Summary
+        let reasonCounts: [String: Int]
+        let durationMilliseconds: Int
+        let peakProcessRSSMiB: Int?
+        let mediaFilesModified = false
+
+        init(command: String, summary: Summary, reasonCounts: [String: Int], startedAt: TimeInterval) {
+            self.command = command
+            self.summary = summary
+            self.reasonCounts = reasonCounts
+            durationMilliseconds = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+            var usage = rusage()
+            peakProcessRSSMiB = getrusage(RUSAGE_SELF, &usage) == 0
+                ? Int((Double(usage.ru_maxrss) / 1_048_576).rounded(.up)) : nil
+        }
+    }
+
+    private static func countCodes(_ codes: [String]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for code in codes { counts[code, default: 0] += 1 }
+        return counts
     }
 
     private static func printJSON<T: Encodable>(_ value: T) throws {
@@ -1587,17 +1640,59 @@ struct PhotoArchiveCLI {
         print("No media files were modified.")
     }
 
-    private static func runDoctor() {
+    private struct DoctorReport: Encodable {
+        let schemaVersion = 1
+        let privacyMode = "agent_safe"
+        let version: String
+        let macOS: String
+        let optionalTools: [String: Bool]
+        let productionDriveApplyAvailable: Bool
+        let scanDiagnostics: ScanDiagnostics
+    }
+
+    private static func runDoctor(_ arguments: [String]) throws {
+        var outputOptions = JSONOutputOptions()
+        var catalogURL = PhotoArchivePaths.defaultCatalogURL
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--json", "--agent-json":
+                outputOptions.consume(argument)
+            case "--catalog":
+                catalogURL = fileURL(try value(after: argument, at: &index, in: arguments))
+            case "--help", "-h":
+                print("Usage: photoarchive doctor [--catalog PATH] [--json|--agent-json]")
+                return
+            default:
+                throw CLIError(detail: "Unknown doctor option: \(argument)")
+            }
+            index += 1
+        }
+        try outputOptions.validate()
+        let tools = ["rclone", "czkawka_cli", "exiftool", "ffprobe"]
+        let diagnostics = ScanDiagnostics.inspect(catalogURL: catalogURL)
+        if outputOptions.mode != .text {
+            try printJSON(DoctorReport(
+                version: version, macOS: ProcessInfo.processInfo.operatingSystemVersionString,
+                optionalTools: Dictionary(uniqueKeysWithValues: tools.map { ($0, executablePath($0) != nil) }),
+                productionDriveApplyAvailable: RcloneBisyncService.productionApplyAvailable,
+                scanDiagnostics: diagnostics
+            ))
+            return
+        }
         print("PhotoArchiveKit \(version)")
         print("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
-        print("Default catalog: \(PhotoArchivePaths.defaultCatalogURL.path)")
+        print("Catalog: \(catalogURL.path)")
+        print("Scan diagnostics: \(diagnostics.catalogState); use --agent-json for aggregate evidence.")
+        print("Production Drive apply: \(RcloneBisyncService.productionApplyAvailable ? "available" : "disabled")")
         print("")
         print("Required core dependencies:")
         print("  Apple AVFoundation/ImageIO/CryptoKit: available")
         print("  SQLite: linked by the Swift package")
         print("")
         print("Optional interoperability tools (not bundled):")
-        for tool in ["rclone", "czkawka_cli", "exiftool", "ffprobe"] {
+        for tool in tools {
             if let path = executablePath(tool) {
                 print("  \(tool): \(path)")
             } else {
@@ -1687,7 +1782,7 @@ struct PhotoArchiveCLI {
               photoarchive settings [show]
               photoarchive settings deletion-destination trash
               photoarchive settings deletion-destination quarantine PATH
-              photoarchive doctor
+              photoarchive doctor [--catalog PATH] [--json|--agent-json]
               photoarchive version
 
             Scan, archive-coverage, plan, and duplicate-review are media-read-only. duplicate-review writes only
@@ -2016,6 +2111,8 @@ struct PhotoArchiveCLI {
               --catalog PATH             SQLite catalog path
               --json                     Print the full local diagnostic JSON report
               --agent-json               Print path-free, metadata-minimized JSON for AI agents
+              --summary                  With --agent-json on scan/plan/archive-plan/organize-plan,
+                                         omit item arrays and report counts only
               --no-exact-duplicates      Skip exact duplicate comparisons
               --fresh                    Ignore metadata/exact-hash caches for a complete rescan
               --exact-engine ENGINE      automatic, native, or czkawka (default: automatic)
