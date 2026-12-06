@@ -123,6 +123,22 @@ swift run photoarchive scan --agent-json --inbox "~/Photo Inbox"
 
 `--json` may contain local paths and filenames. `--agent-json` is the privacy-minimized interface. Failures exit with status 1 and print a path-free diagnostic to stderr.
 
+### Aggregate evidence and improvement candidates
+
+Use compact output when individual opaque item IDs are unnecessary:
+
+```bash
+swift run photoarchive scan --agent-json --summary --no-progress --inbox "~/Photo Inbox"
+swift run photoarchive plan --agent-json --summary --no-progress --inbox "~/Photo Inbox"
+swift run photoarchive doctor --agent-json
+```
+
+`--summary` also works with `organize-plan` and `archive-plan` (their normal arguments and local-private artifact behavior are unchanged). It returns counts by warning/reason, total elapsed time, and process peak RSS in MiB, without per-item arrays. Keep the original `--agent-json` output for decisions requiring opaque IDs.
+
+Ordinary foreground scans (including GUI scans) best-effort record only bounded aggregate evidence in the existing catalog: counts, metadata/hash reuse, coarse phase durations, and recognized warning codes. No media paths, names, hashes, identifiers, timestamps of capture, or warning text enter this evidence. On new successful scans it retains at most 64 observations from the last 90 days, each at most 16 KiB of payload, without deleting scan history or recovery data. No daemon, telemetry, or AI service is involved.
+
+`doctor --agent-json [--catalog PATH]` reads existing evidence without creating/migrating the catalog or scanning media. It reports tool availability, the production Drive apply gate, recorded session status, the latest successful observation, and the previous observation for matching roots, roles, scan options and OS/cache version. Deltas are descriptive, not proof of unchanged media or a regression; fresh and cached scans are not compared. Repeated actionable warnings and unfinished recorded sessions become deduplicated investigation candidates, not automatic fixes or cleanup decisions. A recorded running session is not proof of a live process. Missing, expired, or unreadable evidence is reported explicitly. These diagnostics never substitute for fresh mutation preconditions.
+
 ## Root registry and purposes
 
 The native app exposes only three purposes: **Default** for normal comparison and cleanup, **Long-term Archive** when that location's copy should be preferred for retention, and **Read-only** when files may be compared but never moved or deleted. Provider/import provenance such as Google Takeout is detected and kept internally rather than requested from the user.
@@ -335,14 +351,15 @@ External tools never own PhotoArchiveKit's semantic truth, Live Photo logical-it
 
 ## Development
 
-Before submitting a meaningful change, run:
+The developer-only helper uses the existing tests and Python 3 from the development environment:
 
 ```bash
-swift build
-swift run photoarchive-selftest
-bash scripts/check-public-tree.sh
-git diff --check
+python3 scripts/maintainer.py status
+python3 scripts/maintainer.py verify --check cli
+python3 scripts/maintainer.py verify --full --resume
 ```
+
+`status` reports Git changes, matching prior test receipts, remaining checks, and failed checks. By default selection uses changes relative to HEAD; use `--base REF` for committed changes. `verify` selects relevant existing checks and `--full` includes the required baseline (build, synthetic self-test, CLI privacy, public tree, diff and helper tests). During iteration, use `--check NAME` to run a specific check. `--resume` reuses only passed checks with identical public source contents, toolchain/environment and an unexpired per-check receipt; failed/skipped checks are not passes. The single local-only `.local/verification.json` holds bounded results (32 KiB, 90-day expiry), not raw test logs. Manual real-library/HDD/GUI verification remains separate.
 
 When `rclone` is installed, also run the isolated bisync regression suite:
 

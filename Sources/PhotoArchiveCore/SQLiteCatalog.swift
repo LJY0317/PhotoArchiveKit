@@ -120,15 +120,14 @@ final class SQLiteCatalog {
     private var database: OpaquePointer?
     private let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(url: URL) throws {
+    init(url: URL, readOnly: Bool = false) throws {
         self.url = url.standardizedFileURL
-        let parent = self.url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: parent,
-            withIntermediateDirectories: true
-        )
+        if !readOnly {
+            let parent = self.url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
 
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
         let result = sqlite3_open_v2(self.url.path, &database, flags, nil)
         guard result == SQLITE_OK else {
             let message = database.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
@@ -137,6 +136,7 @@ final class SQLiteCatalog {
             throw CatalogError.cannotOpen(path: self.url.path, message: message)
         }
 
+        if readOnly { return }
         try execute("PRAGMA foreign_keys = ON")
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA synchronous = NORMAL")
@@ -422,6 +422,81 @@ final class SQLiteCatalog {
                 .int64(Int64(summary.warningCount)),
                 .text(sessionID)
             ]
+        )
+    }
+
+    // Best-effort diagnostics outside the completed scan transaction.
+    func recordScanObservation(sessionID: String, scope: Data, observation: ScanObservation) throws {
+        let now = Date().timeIntervalSince1970
+        let payload = try JSONEncoder().encode(observation)
+        try withTransaction {
+            try run(
+                "INSERT OR REPLACE INTO scan_observations VALUES (?, ?, ?, ?)",
+                bindings: [.text(sessionID), .double(now), .blob(scope), .blob(payload)]
+            )
+            try run(
+                """
+                DELETE FROM scan_observations
+                WHERE observed_at < ? OR session_id NOT IN (
+                    SELECT session_id FROM scan_observations
+                    ORDER BY observed_at DESC, session_id DESC LIMIT 64
+                )
+                """,
+                bindings: [.double(now - 90 * 86400)]
+            )
+        }
+    }
+
+    func scanDiagnostics() throws -> ScanDiagnostics {
+        let cutoff = Date().timeIntervalSince1970 - 90 * 86400
+        let status = try queryText(
+            "SELECT status FROM scan_sessions WHERE started_at >= ? ORDER BY started_at DESC, id DESC LIMIT 1",
+            bindings: [.double(cutoff)]
+        ).flatMap { ["running", "complete", "failed", "interrupted"].contains($0) ? $0 : nil }
+        guard try queryText(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scan_observations'",
+            bindings: []
+        ) != nil else { return ScanDiagnostics(catalogState: "not_observed", latestRecordedSessionStatus: status) }
+        let latest = try withStatement(
+            """
+            SELECT scope, payload, session_id FROM scan_observations
+            WHERE observed_at >= ? ORDER BY observed_at DESC, session_id DESC LIMIT 1
+            """,
+            bindings: [.double(cutoff)]
+        ) { statement -> (Data, Data, String)? in
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW,
+                  let scope = sqlite3_column_blob(statement, 0),
+                  let payload = sqlite3_column_blob(statement, 1),
+                  let id = sqlite3_column_text(statement, 2) else {
+                throw sqliteError(sql: "SELECT latest scan observation")
+            }
+            return (Data(bytes: scope, count: Int(sqlite3_column_bytes(statement, 0))),
+                    Data(bytes: payload, count: Int(sqlite3_column_bytes(statement, 1))),
+                    String(cString: id))
+        }
+        guard let latest else { return ScanDiagnostics(catalogState: "not_observed", latestRecordedSessionStatus: status) }
+        let previous = try queryBlob(
+            """
+            SELECT payload FROM scan_observations WHERE scope = ? AND session_id != ?
+            AND observed_at >= ? ORDER BY observed_at DESC, session_id DESC LIMIT 1
+            """,
+            bindings: [.blob(latest.0), .text(latest.2), .double(cutoff)]
+        )
+        let decoder = JSONDecoder()
+        func decode(_ payload: Data) throws -> ScanObservation {
+            let observation = try decoder.decode(ScanObservation.self, from: payload)
+            guard observation.hasSafeAggregateKeys else {
+                throw CatalogError.invalidCatalogValue("Invalid scan observation aggregate.")
+            }
+            return observation
+        }
+        return ScanDiagnostics(
+            catalogState: "observed",
+            latest: try decode(latest.1),
+            previousComparable: try previous.map(decode),
+            latestRecordedSessionStatus: status
         )
     }
 
@@ -1581,6 +1656,13 @@ final class SQLiteCatalog {
                 resource_count INTEGER NOT NULL DEFAULT 0,
                 asset_count INTEGER NOT NULL DEFAULT 0,
                 warning_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS scan_observations (
+                session_id TEXT PRIMARY KEY REFERENCES scan_sessions(id) ON DELETE CASCADE,
+                observed_at REAL NOT NULL,
+                scope BLOB NOT NULL,
+                payload BLOB NOT NULL CHECK(length(payload) <= 16384)
             );
 
             CREATE TABLE IF NOT EXISTS scan_session_roots (

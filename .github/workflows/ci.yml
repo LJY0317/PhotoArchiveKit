@@ -30,8 +30,11 @@ jobs:
       - name: Run synthetic self-test
         run: swift run photoarchive-selftest
 
-      - name: Check CLI privacy and root commands
+      - name: Check CLI privacy, root commands and scan diagnostics
         run: bash scripts/test-cli.sh
+
+      - name: Check maintainer verification planning
+        run: python3 scripts/test-maintainer.py
 
       - name: Check CLI startup
         run: swift run photoarchive doctor

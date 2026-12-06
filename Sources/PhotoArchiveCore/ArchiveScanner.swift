@@ -154,6 +154,14 @@ public final class ArchiveScanner {
         defer { scanLock?.release() }
 
         let startedAt = Date()
+        let observationStart = ProcessInfo.processInfo.systemUptime
+        var phaseStart = observationStart
+        var phaseMilliseconds: [String: Int] = [:]
+        func finishPhase(_ stage: ScanProgressStage) {
+            let now = ProcessInfo.processInfo.systemUptime
+            phaseMilliseconds[stage.rawValue] = Int((now - phaseStart) * 1000)
+            phaseStart = now
+        }
         let progressEmitter = ScanProgressEmitter(handler: options.progressHandler)
         let progressHandler: ScanProgressHandler = { progress in
             progressEmitter.emit(progress)
@@ -193,6 +201,7 @@ public final class ArchiveScanner {
                 completedUnitCount: pending.count,
                 totalUnitCount: pending.count
             ))
+            finishPhase(.enumerating)
             let metadataReuse: (resources: [ProbedResource], remaining: [PendingFile])
             if options.reuseMetadataCache {
                 metadataReuse = try catalog.reuseCachedMetadata(
@@ -244,6 +253,7 @@ public final class ArchiveScanner {
                 }
             }
 
+            finishPhase(.metadata)
             if options.computeExactDuplicates {
                 warnings.append(contentsOf: try await hashDuplicateCandidates(
                     resources: &resources,
@@ -253,6 +263,7 @@ public final class ArchiveScanner {
                     progressHandler: progressHandler
                 ))
             }
+            finishPhase(.hashingDuplicates)
             if options.computeArchiveIntegrityPreconditions {
                 warnings.append(contentsOf: await hashArchiveIntegrityPreconditions(
                     resources: &resources,
@@ -261,6 +272,7 @@ public final class ArchiveScanner {
                 ))
             }
 
+            finishPhase(.hashingIntegrity)
             warnings.append(contentsOf: metadataWarnings(resources))
             warnings.append(contentsOf: AssetAssembler.unverifiedBasenamePairWarnings(
                 resources: resources
@@ -359,6 +371,17 @@ public final class ArchiveScanner {
             guard let finalReport else {
                 throw CatalogError.invalidCatalogValue("Scan report was not assembled.")
             }
+            finishPhase(.cataloging)
+            let observation = ScanObservation(
+                report: finalReport, options: options,
+                duration: Int((ProcessInfo.processInfo.systemUptime - observationStart) * 1000),
+                phases: phaseMilliseconds
+            )
+            try? catalog.recordScanObservation(
+                sessionID: sessionID,
+                scope: ScanObservation.scopeKey(roots: roots, options: options),
+                observation: observation
+            )
             progressHandler(ScanProgress(
                 stage: .finalizing,
                 completedUnitCount: 1,
