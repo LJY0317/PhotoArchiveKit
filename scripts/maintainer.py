@@ -224,7 +224,7 @@ def main():
             "branch": git("branch", "--show-current").decode().strip(),
             "worktreeCount": sum(line.startswith(b"worktree ") for line in git("worktree", "list", "--porcelain").splitlines()),
             "base": base, "changedPaths": paths, "unknownUntrackedCount": unknown,
-            "handoff": ".local/STATE.md", "milestones": ".local/MILESTONES.md",
+            "handoff": ".local/STATE.md",
             "selectedChecks": checks, "reusablePassedChecks": sorted(previous),
             "remainingChecks": [key for key in checks if key not in previous],
             "lastMatchingResults": matched,
