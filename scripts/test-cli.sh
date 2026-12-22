@@ -146,6 +146,9 @@ require_failure quarantine --summary --agent-json --catalog "$diag_catalog" "$ro
 
 # All mutations below concern disposable synthetic diagnostics, never media or real catalogs.
 sqlite3 "$diag_catalog" "UPDATE scan_observations SET observed_at=0"
+"$cli" catalog export --output "$fixture/snapshot.jsonl" --catalog "$diag_catalog" >/dev/null
+test -s "$fixture/snapshot.jsonl"
+sqlite3 "$diag_catalog" "PRAGMA wal_checkpoint" >/dev/null
 "$cli" doctor --agent-json --catalog "$diag_catalog" | require_field scanDiagnostics.catalogState not_observed
 "$cli" scan --agent-json --summary --no-progress --catalog "$diag_catalog" "$root" >/dev/null
 test "$(sqlite3 "$diag_catalog" 'SELECT count(*) FROM scan_observations')" = 1

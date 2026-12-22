@@ -1104,8 +1104,8 @@ private final class SnapshotSQLite {
     private let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     init(url: URL, readOnly: Bool) throws {
-        let flags = (readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE))
-            | SQLITE_OPEN_FULLMUTEX
+        // query_only instead of READONLY: see SQLiteCatalog.init.
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (readOnly ? 0 : SQLITE_OPEN_CREATE)
         let result = sqlite3_open_v2(url.path, &database, flags, nil)
         guard result == SQLITE_OK else {
             if let database { sqlite3_close(database) }
@@ -1113,6 +1113,7 @@ private final class SnapshotSQLite {
             throw CatalogSnapshotError.restoreFailed
         }
         try execute("PRAGMA foreign_keys = ON")
+        if readOnly { try execute("PRAGMA query_only = ON") }
     }
 
     deinit {

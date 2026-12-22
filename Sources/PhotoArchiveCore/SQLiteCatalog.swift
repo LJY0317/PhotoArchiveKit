@@ -127,7 +127,9 @@ final class SQLiteCatalog {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
 
-        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
+        // A read-only handle cannot open a WAL catalog whose -wal/-shm files are gone (closed by a
+        // non-Apple SQLite, or copied alone). Open without CREATE and let query_only refuse writes.
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (readOnly ? 0 : SQLITE_OPEN_CREATE)
         let result = sqlite3_open_v2(self.url.path, &database, flags, nil)
         guard result == SQLITE_OK else {
             let message = database.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
@@ -136,7 +138,10 @@ final class SQLiteCatalog {
             throw CatalogError.cannotOpen(path: self.url.path, message: message)
         }
 
-        if readOnly { return }
+        if readOnly {
+            try execute("PRAGMA query_only = ON")
+            return
+        }
         try execute("PRAGMA foreign_keys = ON")
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA synchronous = NORMAL")
