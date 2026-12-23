@@ -138,6 +138,9 @@ final class SQLiteCatalog {
             throw CatalogError.cannotOpen(path: self.url.path, message: message)
         }
 
+        // Another connection holds a short exclusive lock while it closes or writes; wait for it.
+        sqlite3_busy_timeout(database, 5_000)
+
         if readOnly {
             try execute("PRAGMA query_only = ON")
             return

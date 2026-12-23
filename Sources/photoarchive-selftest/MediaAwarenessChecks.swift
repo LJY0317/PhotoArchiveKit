@@ -15,6 +15,7 @@ enum MediaAwarenessChecks {
         try await checkVideoVersions(in: folder("video-versions", temporary))
         try await checkSimilarCleanup(in: folder("similar-cleanup", temporary))
         try await checkMissingFileRecords(in: folder("missing-records", temporary))
+        try await checkOverlappingCatalogUse(in: folder("overlap", temporary))
     }
 
     // MARK: - Formats
@@ -442,6 +443,19 @@ enum MediaAwarenessChecks {
         try expect(try SimilarityCache.size(catalogURL: catalog) > 0, "the cache should report its size")
         try SimilarityCache.clear(catalogURL: catalog)
         try expect(try SimilarityCache.size(catalogURL: catalog) == 0, "the cache should be empty after clearing")
+    }
+
+    /// Closing the last connection locks the catalog briefly. Opening it at that moment, as the app
+    /// does between a cleanup, the scan after it and the reload, must wait instead of failing.
+    private static func checkOverlappingCatalogUse(in base: URL) async throws {
+        let catalog = base.appendingPathComponent("c.sqlite3")
+        _ = try ArchiveScanner(catalogURL: catalog)
+        try await withThrowingTaskGroup(of: Void.self) { tasks in
+            for _ in 0..<4 {
+                tasks.addTask { for _ in 0..<50 { _ = try ArchiveScanner(catalogURL: catalog) } }
+            }
+            try await tasks.waitForAll()
+        }
     }
 
     // MARK: - Helpers
