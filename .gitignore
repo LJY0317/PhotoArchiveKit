@@ -44,7 +44,6 @@ tokens/
 *.bak
 *.cache
 # Local maintainer state and private working notes
-.local/
 /STATE.md
 state/private/
 test-output/
@@ -69,6 +68,7 @@ private-fixtures/
 *.jpg
 *.jpeg
 *.png
+!/Assets/AppIcon.icon/Assets/AppIcon.png
 *.gif
 *.tif
 *.tiff

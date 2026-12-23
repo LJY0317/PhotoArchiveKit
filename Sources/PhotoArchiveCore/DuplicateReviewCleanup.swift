@@ -114,7 +114,7 @@ public enum DuplicateReviewCleanupExecutor {
         let relativePath: String
     }
 
-    private struct VerifiedMove {
+    struct VerifiedMove {
         let itemID: String
         let resourceID: String
         let rootID: String
@@ -125,7 +125,7 @@ public enum DuplicateReviewCleanupExecutor {
         let isRedundant: Bool
     }
 
-    private struct Verification {
+    struct Verification {
         let moves: [VerifiedMove]
         let itemCount: Int
         let nonRedundantResourceCount: Int
@@ -200,7 +200,7 @@ public enum DuplicateReviewCleanupExecutor {
         case .customQuarantine(let targetURL):
             return try applyCustomQuarantine(
                 report: report,
-                plan: plan,
+                policy: "\(plan.policy)+manual_review_selection_v1",
                 verification: verification,
                 targetURL: targetURL
             )
@@ -441,7 +441,7 @@ public enum DuplicateReviewCleanupExecutor {
         )
     }
 
-    private static func validateRootIdentity(_ root: RootScanReport) throws {
+    static func validateRootIdentity(_ root: RootScanReport) throws {
         let rootURL = URL(fileURLWithPath: root.canonicalPath, isDirectory: true).standardizedFileURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDirectory),
@@ -458,7 +458,7 @@ public enum DuplicateReviewCleanupExecutor {
         }
     }
 
-    private static func currentHash(
+    static func currentHash(
         resource: ScannedResourceReport,
         url: URL,
         details: DuplicateReviewResourceDetails?,
@@ -626,7 +626,7 @@ public enum DuplicateReviewCleanupExecutor {
         return output
     }
 
-    private static func applySystemTrash(
+    static func applySystemTrash(
         report: ScanReport,
         verification: Verification,
         trashMover: (URL) throws -> URL
@@ -686,7 +686,7 @@ public enum DuplicateReviewCleanupExecutor {
         )
     }
 
-    private static func systemTrashMover(_ sourceURL: URL) throws -> URL {
+    static func systemTrashMover(_ sourceURL: URL) throws -> URL {
         var resultingURL: NSURL?
         try FileManager.default.trashItem(at: sourceURL, resultingItemURL: &resultingURL)
         guard let resultingURL else {
@@ -695,9 +695,9 @@ public enum DuplicateReviewCleanupExecutor {
         return resultingURL as URL
     }
 
-    private static func applyCustomQuarantine(
+    static func applyCustomQuarantine(
         report: ScanReport,
-        plan: ReconciliationPlan,
+        policy: String,
         verification: Verification,
         targetURL rawTargetURL: URL
     ) throws -> DuplicateReviewCleanupReport {
@@ -740,7 +740,7 @@ public enum DuplicateReviewCleanupExecutor {
         let pending = QuarantineManifest(
             schemaVersion: 1,
             sessionID: operationID,
-            policy: "\(plan.policy)+manual_review_selection_v1",
+            policy: policy,
             createdAt: Date(),
             state: "pending",
             targetPath: targetURL.path,
@@ -810,7 +810,7 @@ public enum DuplicateReviewCleanupExecutor {
         )
     }
 
-    private static func destinationMetadata(
+    static func destinationMetadata(
         _ destination: DuplicateCleanupDestination
     ) -> (kind: DuplicateCleanupDestinationKind, path: String?) {
         switch destination {
@@ -821,7 +821,7 @@ public enum DuplicateReviewCleanupExecutor {
         }
     }
 
-    private static func validateDestination(
+    static func validateDestination(
         _ destination: DuplicateCleanupDestination,
         report: ScanReport
     ) throws {
@@ -853,7 +853,7 @@ public enum DuplicateReviewCleanupExecutor {
         return childPath.hasPrefix(prefix)
     }
 
-    private static func makeReport(
+    static func makeReport(
         report: ScanReport,
         verification: Verification,
         dryRun: Bool,

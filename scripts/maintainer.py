@@ -6,14 +6,13 @@ import json
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-RECEIPT = ROOT / ".local" / "verification.json"
+RECEIPT = ROOT / ".build" / "verification.json"
 MAX_AGE = 90 * 86400
 MAX_RECEIPT_BYTES = 32768
 
@@ -25,23 +24,8 @@ CHECKS = {
     "selftest": ["swift", "run", "photoarchive-selftest"],
     "cli": ["bash", "scripts/test-cli.sh"],
     "retention": ["swift", "run", "photoarchive-retention-selftest"],
-    "review-scroll": ["bash", "scripts/test-review-scroll.sh"],
-    "review-generation": ["bash", "scripts/test-review-generation.sh"],
-    "review-keyboard": ["bash", "scripts/test-review-keyboard-focus.sh"],
-    "review-roots": ["bash", "scripts/test-review-roots.sh"],
-    "bisync-service": ["bash", "scripts/test-bisync-service.sh"],
-    "bisync-engine": ["bash", "scripts/test-bisync.sh"],
 }
 BASELINE = ("public-tree", "diff", "maintainer", "build", "selftest", "cli")
-REVIEW = {
-    "review-scroll": ("ReviewComparisonScrollView.swift", "ReviewWindowLayout.swift",
-                      "ComparisonScrollTests.swift", "test-review-scroll.sh"),
-    "review-generation": ("ReviewGenerationGate.swift", "GenerationGateTests.swift",
-                          "test-review-generation.sh"),
-    "review-keyboard": ("ReviewKeyboardFocusState.swift", "KeyboardFocusTests.swift",
-                        "test-review-keyboard-focus.sh"),
-    "review-roots": ("ReviewRootList.swift", "RootListTests.swift", "test-review-roots.sh"),
-}
 
 
 def git(*args):
@@ -53,7 +37,7 @@ def names(raw):
 
 
 def known_public(path):
-    return path.startswith(("Sources/", "Tests/", "scripts/", ".github/")) or path in {
+    return path.startswith(("Sources/", "scripts/", ".github/")) or path in {
         "Package.swift", "Package.resolved", "README.md", "LICENSE", ".gitignore",
         "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
     }
@@ -74,17 +58,6 @@ def selected_checks(paths, full=False, unknown=False):
         result = {"public-tree", "diff"}
     for path in paths:
         basename = Path(path).name
-        if basename in ("ReviewStore.swift", "ReviewRootView.swift", "PhotoArchiveReviewApp.swift"):
-            result.update(REVIEW)
-        for check, files in REVIEW.items():
-            if basename in files:
-                result.add(check)
-        if (path.startswith("Sources/photoarchive-bisync-selftest/") or
-            basename.startswith(("FolderSync", "RcloneBisync", "GoogleDriveRevisionAPI", "DriveRevisionRecovery"))
-            or basename == "test-bisync-service.sh"):
-            result.add("bisync-service")
-        if basename == "test-bisync.sh":
-            result.add("bisync-engine")
         if basename == "OperationArtifactRetention.swift" or path.startswith("Sources/photoarchive-retention-selftest/"):
             result.add("retention")
     return [key for key in CHECKS if key in result]
@@ -125,8 +98,7 @@ def environment_fingerprint():
         return None
     environment = [swift, sdk, platform.machine(), platform.mac_ver()[0],
                    os.environ.get("DEVELOPER_DIR"), os.environ.get("TOOLCHAINS"),
-                   capture(["sw_vers", "-buildVersion"]),
-                   capture(["rclone", "version"]) if shutil.which("rclone") else None]
+                   capture(["sw_vers", "-buildVersion"])]
     return hashlib.sha256(json.dumps(environment).encode()).hexdigest()
 
 
@@ -224,12 +196,12 @@ def main():
             "branch": git("branch", "--show-current").decode().strip(),
             "worktreeCount": sum(line.startswith(b"worktree ") for line in git("worktree", "list", "--porcelain").splitlines()),
             "base": base, "changedPaths": paths, "unknownUntrackedCount": unknown,
-            "handoff": ".local/STATE.md",
+            "handoff": "STATE.md",
             "selectedChecks": checks, "reusablePassedChecks": sorted(previous),
             "remainingChecks": [key for key in checks if key not in previous],
             "lastMatchingResults": matched,
             "improvementCandidates": [key for key, result in matched.items() if result["status"] == "failed"],
-            "receipt": ".local/verification.json",
+            "receipt": ".build/verification.json",
         }, indent=2))
         return 0
 

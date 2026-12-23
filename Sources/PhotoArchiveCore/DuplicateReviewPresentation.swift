@@ -578,7 +578,7 @@ public enum DuplicateReviewPresentationBuilder {
                     start = index + 1
                     continue
                 }
-                let name = String(cString: Array(nameBuffer[start...index]))
+                let name = String(decoding: nameBuffer[start..<index].map(UInt8.init(bitPattern:)), as: UTF8.self)
                 let byteCount = name.withCString { getxattr(path, $0, nil, 0, 0, 0) }
                 let digest: String?
                 if byteCount > 0 {

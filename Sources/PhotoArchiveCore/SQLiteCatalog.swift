@@ -145,7 +145,7 @@ final class SQLiteCatalog {
         try execute("PRAGMA foreign_keys = ON")
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA synchronous = NORMAL")
-        try migrate()
+        try createSchema()
     }
 
     deinit {
@@ -318,18 +318,15 @@ final class SQLiteCatalog {
         rootID: String,
         inputKind: SourceRootKind
     ) throws -> RootUsageRole {
+        let desiredRole = RootUsageRole.defaultForNewRoot(kind: inputKind)
         let registrationState = try queryText(
             "SELECT state FROM root_registrations WHERE root_id = ?",
             bindings: [.text(rootID)]
         )
         if registrationState != nil {
-            return try ensureRootUsageRole(
-                rootID: rootID,
-                defaultRole: .legacyDefault(kind: inputKind)
-            )
+            return try ensureRootUsageRole(rootID: rootID, defaultRole: desiredRole)
         }
 
-        let desiredRole = RootUsageRole.defaultForNewRoot(kind: inputKind)
         let currentRole = try queryText(
             "SELECT role FROM root_usage_roles WHERE root_id = ?",
             bindings: [.text(rootID)]
@@ -565,7 +562,9 @@ final class SQLiteCatalog {
                         relative_path = ?, file_name = ?, file_extension = ?, media_kind = ?, byte_size = ?,
                         modified_at = ?, added_at = ?, capture_local_time = ?, capture_utc_offset = ?,
                         capture_instant = ?, capture_source = ?, capture_confidence = ?,
-                        exact_hash = ?, live_identifier_fingerprint = ?, metadata_probe_failed = ?,
+                        exact_hash = COALESCE(?, CASE
+                            WHEN byte_size = ? AND modified_at = ? THEN exact_hash END),
+                        live_identifier_fingerprint = ?, metadata_probe_failed = ?,
                         last_seen_session = ?
                     WHERE id = ?
                     """,
@@ -1303,6 +1302,195 @@ final class SQLiteCatalog {
         }
     }
 
+    // MARK: - Excluded files
+
+    func persistExcludedFiles(sessionID: String, counts: [String: [String: Int]]) throws {
+        for (rootID, byExtension) in counts {
+            for (fileExtension, count) in byExtension {
+                try run(
+                    "INSERT OR REPLACE INTO scan_excluded_files VALUES (?, ?, ?, ?)",
+                    bindings: [.text(sessionID), .text(rootID), .text(fileExtension), .int64(Int64(count))]
+                )
+            }
+        }
+    }
+
+    private func excludedFiles(sessionID: String, rootID: String) throws -> [String: Int] {
+        try withStatement(
+            "SELECT file_extension, file_count FROM scan_excluded_files WHERE scan_session_id = ? AND root_id = ?",
+            bindings: [.text(sessionID), .text(rootID)]
+        ) { statement in
+            var output: [String: Int] = [:]
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let text = sqlite3_column_text(statement, 0) else { continue }
+                output[String(cString: text)] = Int(sqlite3_column_int64(statement, 1))
+            }
+            return output
+        }
+    }
+
+    // MARK: - Integrity
+
+    /// Compares freshly read bytes with the last trusted hash before that hash is replaced.
+    ///
+    /// Same modification date but different bytes is what silent corruption looks like. The
+    /// trusted hash stays in the finding until the bytes return or the person accepts them.
+    func recordIntegrityFindings(
+        resources: [ProbedResource],
+        portableHashes: [String: [String: PortableHashEvidence]]
+    ) throws -> [ScanWarning] {
+        var warnings: [ScanWarning] = []
+        for rootID in Set(resources.map(\.root.id)) {
+            let catalog = try cachedExactHashIndex(rootID: rootID).byRelativePath
+            let portable = portableHashes[rootID] ?? [:]
+            let open = Dictionary(uniqueKeysWithValues: try integrityFindings(rootID: rootID)
+                .map { ($0.relativePath, $0) })
+
+            for resource in resources where resource.root.id == rootID && resource.mediaKind != .sidecar {
+                guard let observed = resource.exactHash else {
+                    if open[resource.relativePath] != nil { warnings.append(integrityWarning(resource)) }
+                    continue
+                }
+                // The Mac's own record wins; the drive's inventory only covers files new to this Mac.
+                let baseline: Data?
+                if let known = catalog[resource.relativePath] {
+                    baseline = modificationTimesMatch(known.modifiedAt, resource.modifiedAt) ? known.exactHash : nil
+                } else {
+                    baseline = portable[resource.relativePath].flatMap {
+                        modificationTimesMatch($0.modifiedAt, resource.modifiedAt) ? $0.exactHash : nil
+                    }
+                }
+                let expected = open[resource.relativePath]?.expectedHash ?? baseline
+
+                // A new modification date means an ordinary edit, not silent damage.
+                let isOrdinaryEdit = catalog[resource.relativePath].map {
+                    !modificationTimesMatch($0.modifiedAt, resource.modifiedAt)
+                } ?? false
+                guard let expected, expected != observed, !isOrdinaryEdit else {
+                    if open[resource.relativePath] != nil {
+                        try removeIntegrityFinding(rootID: rootID, relativePath: resource.relativePath)
+                    }
+                    continue
+                }
+                try run(
+                    """
+                    INSERT INTO integrity_findings VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(root_id, relative_path) DO UPDATE SET observed_hash = excluded.observed_hash
+                    """,
+                    bindings: [
+                        .text(rootID), .text(resource.relativePath), .blob(expected), .blob(observed),
+                        .double(Date().timeIntervalSince1970)
+                    ]
+                )
+                warnings.append(integrityWarning(resource))
+            }
+        }
+        return warnings
+    }
+
+    private func integrityWarning(_ resource: ProbedResource) -> ScanWarning {
+        ScanWarning(
+            code: IntegrityFinding.warningCode,
+            message: "The contents changed although the modification date did not. Compare it with another copy before trusting it.",
+            rootID: resource.root.id,
+            relativePath: resource.relativePath
+        )
+    }
+
+    func integrityFindings(rootID: String? = nil) throws -> [IntegrityFinding] {
+        try withStatement(
+            """
+            SELECT f.root_id, f.relative_path, f.expected_hash, f.observed_hash, f.detected_at, s.canonical_path
+            FROM integrity_findings f JOIN source_roots s ON s.id = f.root_id
+            WHERE ?1 IS NULL OR f.root_id = ?1
+            ORDER BY f.root_id, f.relative_path
+            """,
+            bindings: [rootID.map(SQLiteBinding.text) ?? .null]
+        ) { statement in
+            var output: [IntegrityFinding] = []
+            while true {
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE { return output }
+                guard result == SQLITE_ROW,
+                      let root = sqlite3_column_text(statement, 0),
+                      let path = sqlite3_column_text(statement, 1),
+                      let expected = blob(statement, 2),
+                      let observed = blob(statement, 3),
+                      let rootPath = sqlite3_column_text(statement, 5)
+                else { throw sqliteError(sql: "SELECT integrity findings") }
+                output.append(IntegrityFinding(
+                    rootID: String(cString: root),
+                    rootPath: String(cString: rootPath),
+                    relativePath: String(cString: path),
+                    expectedHash: expected,
+                    observedHash: observed,
+                    detectedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4))
+                ))
+            }
+        }
+    }
+
+    func removeIntegrityFinding(rootID: String, relativePath: String) throws {
+        try run(
+            "DELETE FROM integrity_findings WHERE root_id = ? AND relative_path = ?",
+            bindings: [.text(rootID), .text(relativePath)]
+        )
+    }
+
+    // MARK: - Similarity features
+
+    struct StoredSimilarityFeature {
+        /// Nil records that the file could not be decoded, so it is not retried every time.
+        let payload: Data?
+    }
+
+    /// Only features whose resource still has the size and date they were computed from.
+    func similarityFeatures(engineVersion: Int) throws -> [String: StoredSimilarityFeature] {
+        try withStatement(
+            """
+            SELECT f.resource_id, f.payload FROM similarity_features f
+            JOIN resources r ON r.id = f.resource_id
+            WHERE f.engine_version = ? AND f.byte_size = r.byte_size AND f.modified_at IS r.modified_at
+            """,
+            bindings: [.int64(Int64(engineVersion))]
+        ) { statement in
+            var output: [String: StoredSimilarityFeature] = [:]
+            while true {
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE { return output }
+                guard result == SQLITE_ROW, let id = sqlite3_column_text(statement, 0) else {
+                    throw sqliteError(sql: "SELECT similarity features")
+                }
+                output[String(cString: id)] = StoredSimilarityFeature(payload: blob(statement, 1))
+            }
+        }
+    }
+
+    func storeSimilarityFeatures(_ features: [(resourceID: String, payload: Data?)], engineVersion: Int) throws {
+        try withTransaction {
+            for feature in features {
+                try run(
+                    """
+                    INSERT OR REPLACE INTO similarity_features
+                    SELECT id, ?, byte_size, modified_at, ? FROM resources WHERE id = ?
+                    """,
+                    bindings: [
+                        .int64(Int64(engineVersion)),
+                        feature.payload.map(SQLiteBinding.blob) ?? .null,
+                        .text(feature.resourceID)
+                    ]
+                )
+            }
+        }
+    }
+
+    private func blob(_ statement: OpaquePointer?, _ column: Int32) -> Data? {
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL,
+              let bytes = sqlite3_column_blob(statement, column)
+        else { return nil }
+        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+    }
+
     private func modificationTimesMatch(_ lhs: Date?, _ rhs: Date?) -> Bool {
         guard let lhs, let rhs else { return false }
         return abs(lhs.timeIntervalSince1970 - rhs.timeIntervalSince1970) < 0.001
@@ -1380,40 +1568,6 @@ final class SQLiteCatalog {
         }
 
         return result
-    }
-
-    func persistEvents(sessionID: String, events: [EventSuggestionReport]) throws {
-        try run(
-            "DELETE FROM event_suggestions WHERE scan_session_id = ?",
-            bindings: [.text(sessionID)]
-        )
-
-        for event in events {
-            try run(
-                """
-                INSERT INTO event_suggestions
-                    (scan_session_id, event_id, suggested_folder_name, start_at, end_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                bindings: [
-                    .text(sessionID),
-                    .text(event.eventID),
-                    .text(event.suggestedFolderName),
-                    .double(event.start.timeIntervalSince1970),
-                    .double(event.end.timeIntervalSince1970)
-                ]
-            )
-
-            for assetID in event.assetIDs {
-                try run(
-                    """
-                    INSERT INTO event_members (scan_session_id, event_id, asset_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    bindings: [.text(sessionID), .text(event.eventID), .text(assetID)]
-                )
-            }
-        }
     }
 
     private func ensureAsset(
@@ -1566,6 +1720,8 @@ final class SQLiteCatalog {
             resource.captureTime.map { .text($0.source.rawValue) } ?? .null,
             resource.captureTime.map { .text($0.confidence.rawValue) } ?? .null,
             resource.exactHash.map(SQLiteBinding.blob) ?? .null,
+            .int64(resource.byteSize),
+            resource.modifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null,
             resource.identifierFingerprint.map(SQLiteBinding.blob) ?? .null,
             .int64(resource.metadataProbeFailed ? 1 : 0),
             .text(sessionID),
@@ -1599,7 +1755,7 @@ final class SQLiteCatalog {
         )
     }
 
-    private func migrate() throws {
+    private func createSchema() throws {
         try execute(
             """
             CREATE TABLE IF NOT EXISTS schema_info (
@@ -1676,6 +1832,14 @@ final class SQLiteCatalog {
                 PRIMARY KEY(scan_session_id, root_id)
             );
 
+            CREATE TABLE IF NOT EXISTS scan_excluded_files (
+                scan_session_id TEXT NOT NULL REFERENCES scan_sessions(id) ON DELETE CASCADE,
+                root_id TEXT NOT NULL REFERENCES source_roots(id) ON DELETE CASCADE,
+                file_extension TEXT NOT NULL,
+                file_count INTEGER NOT NULL,
+                PRIMARY KEY(scan_session_id, root_id, file_extension)
+            );
+
             CREATE TABLE IF NOT EXISTS resources (
                 id TEXT PRIMARY KEY,
                 root_id TEXT NOT NULL REFERENCES source_roots(id),
@@ -1739,6 +1903,23 @@ final class SQLiteCatalog {
                 PRIMARY KEY(resource_id, root_id, relative_path)
             );
 
+            CREATE TABLE IF NOT EXISTS integrity_findings (
+                root_id TEXT NOT NULL REFERENCES source_roots(id) ON DELETE CASCADE,
+                relative_path TEXT NOT NULL,
+                expected_hash BLOB NOT NULL,
+                observed_hash BLOB NOT NULL,
+                detected_at REAL NOT NULL,
+                PRIMARY KEY(root_id, relative_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS similarity_features (
+                resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,
+                engine_version INTEGER NOT NULL,
+                byte_size INTEGER NOT NULL,
+                modified_at REAL,
+                payload BLOB
+            );
+
             CREATE TABLE IF NOT EXISTS logical_assets (
                 id TEXT PRIMARY KEY,
                 asset_key TEXT NOT NULL UNIQUE,
@@ -1783,26 +1964,6 @@ final class SQLiteCatalog {
                 collection_id TEXT NOT NULL UNIQUE REFERENCES collections(id) ON DELETE CASCADE
             );
 
-            CREATE TABLE IF NOT EXISTS provider_objects (
-                id TEXT PRIMARY KEY,
-                asset_id TEXT NOT NULL REFERENCES logical_assets(id) ON DELETE CASCADE,
-                provider TEXT NOT NULL,
-                provider_object_id TEXT NOT NULL,
-                mapping_method TEXT NOT NULL,
-                mapping_confidence TEXT NOT NULL,
-                last_observed_at REAL,
-                UNIQUE(provider, provider_object_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS provider_albums (
-                id TEXT PRIMARY KEY,
-                collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-                provider TEXT NOT NULL,
-                provider_album_id TEXT,
-                capability_state TEXT NOT NULL,
-                UNIQUE(provider, collection_id)
-            );
-
             CREATE TABLE IF NOT EXISTS exact_duplicate_groups (
                 id TEXT PRIMARY KEY,
                 sequence_number INTEGER NOT NULL UNIQUE,
@@ -1816,25 +1977,6 @@ final class SQLiteCatalog {
                 resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
                 last_seen_session TEXT NOT NULL REFERENCES scan_sessions(id),
                 PRIMARY KEY(group_id, resource_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS event_suggestions (
-                scan_session_id TEXT NOT NULL REFERENCES scan_sessions(id) ON DELETE CASCADE,
-                event_id TEXT NOT NULL,
-                suggested_folder_name TEXT NOT NULL,
-                start_at REAL NOT NULL,
-                end_at REAL NOT NULL,
-                PRIMARY KEY(scan_session_id, event_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS event_members (
-                scan_session_id TEXT NOT NULL,
-                event_id TEXT NOT NULL,
-                asset_id TEXT NOT NULL REFERENCES logical_assets(id) ON DELETE CASCADE,
-                PRIMARY KEY(scan_session_id, event_id, asset_id),
-                FOREIGN KEY(scan_session_id, event_id)
-                    REFERENCES event_suggestions(scan_session_id, event_id)
-                    ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS resources_last_seen_idx
@@ -1863,78 +2005,13 @@ final class SQLiteCatalog {
                 ON exact_duplicate_members(last_seen_session, group_id);
             CREATE INDEX IF NOT EXISTS sidecar_links_session_idx
                 ON sidecar_links(last_seen_session);
-            CREATE INDEX IF NOT EXISTS provider_objects_asset_idx
-                ON provider_objects(asset_id);
             CREATE INDEX IF NOT EXISTS root_usage_role_history_root_idx
                 ON root_usage_role_history(root_id, changed_at);
-
-            INSERT OR IGNORE INTO root_usage_roles (root_id, role, updated_at)
-            SELECT id,
-                   CASE kind
-                       WHEN 'archive' THEN 'archive'
-                       WHEN 'import_source' THEN 'import_source'
-                       WHEN 'reference' THEN 'reference'
-                       ELSE 'primary_library'
-                   END,
-                   created_at
-            FROM source_roots;
-
-            INSERT INTO root_usage_role_history (root_id, role, changed_at)
-            SELECT rur.root_id, rur.role, rur.updated_at
-            FROM root_usage_roles rur
-            WHERE NOT EXISTS (
-                SELECT 1 FROM root_usage_role_history h WHERE h.root_id = rur.root_id
-            );
             """
         )
-
-        if try !table("resources", hasColumn: "added_at") {
-            try execute("ALTER TABLE resources ADD COLUMN added_at REAL")
-        }
-        if try !table("scan_sessions", hasColumn: "exact_duplicates_computed") {
-            try execute(
-                "ALTER TABLE scan_sessions ADD COLUMN exact_duplicates_computed INTEGER CHECK(exact_duplicates_computed IN (0, 1))"
-            )
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_recorded") {
-            try execute(
-                "ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_recorded INTEGER NOT NULL DEFAULT 0 CHECK(probe_capture_recorded IN (0, 1))"
-            )
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_local_time") {
-            try execute("ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_local_time TEXT")
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_utc_offset") {
-            try execute("ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_utc_offset TEXT")
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_instant") {
-            try execute("ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_instant REAL")
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_source") {
-            try execute("ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_source TEXT")
-        }
-        if try !table("resource_metadata_cache_state", hasColumn: "probe_capture_confidence") {
-            try execute("ALTER TABLE resource_metadata_cache_state ADD COLUMN probe_capture_confidence TEXT")
-        }
     }
 
-    private func table(_ table: String, hasColumn column: String) throws -> Bool {
-        try withStatement("PRAGMA table_info(\(table))", bindings: []) { statement in
-            while true {
-                let result = sqlite3_step(statement)
-                if result == SQLITE_DONE { return false }
-                guard result == SQLITE_ROW else {
-                    throw sqliteError(sql: "PRAGMA table_info(\(table))")
-                }
-                if let name = sqlite3_column_text(statement, 1),
-                   String(cString: name) == column {
-                    return true
-                }
-            }
-        }
-    }
-
-    private enum SQLiteBinding {
+    enum SQLiteBinding {
         case text(String)
         case int64(Int64)
         case double(Double)
@@ -1942,7 +2019,7 @@ final class SQLiteCatalog {
         case null
     }
 
-    private func execute(_ sql: String) throws {
+    func execute(_ sql: String) throws {
         guard let database else {
             throw CatalogError.sqlite(message: "database is closed", sql: sql)
         }
@@ -1956,7 +2033,7 @@ final class SQLiteCatalog {
         }
     }
 
-    private func run(_ sql: String, bindings: [SQLiteBinding]) throws {
+    func run(_ sql: String, bindings: [SQLiteBinding]) throws {
         try withStatement(sql, bindings: bindings) { statement in
             let result = sqlite3_step(statement)
             guard result == SQLITE_DONE else {
@@ -2220,12 +2297,8 @@ final class SQLiteCatalog {
             if requiringExactDuplicates && session.exactDuplicatesComputed != true {
                 continue
             }
-            let observation = try cachedSessionObservationSummary(sessionID: session.sessionID)
-            let sessionRootIDs = try cachedSessionRootIDs(
-                sessionID: session.sessionID,
-                fallback: observation.rootIDs
-            )
-            guard observation.resourceCount == session.resourceCount,
+            let sessionRootIDs = try cachedSessionRootIDs(sessionID: session.sessionID)
+            guard try cachedSessionResourceCount(sessionID: session.sessionID) == session.resourceCount,
                   sessionRootIDs == activeRootIDs
             else {
                 continue
@@ -2243,12 +2316,8 @@ final class SQLiteCatalog {
         let activeRootIDs = Set(activeRoots.map(\.rootID))
         let sessions = try cachedCompletedScanSessions(limit: 64)
         for session in sessions where session.exactDuplicatesComputed == true {
-            let observation = try cachedSessionObservationSummary(sessionID: session.sessionID)
-            let sessionRootIDs = try cachedSessionRootIDs(
-                sessionID: session.sessionID,
-                fallback: observation.rootIDs
-            )
-            guard observation.resourceCount == session.resourceCount,
+            let sessionRootIDs = try cachedSessionRootIDs(sessionID: session.sessionID)
+            guard try cachedSessionResourceCount(sessionID: session.sessionID) == session.resourceCount,
                   !sessionRootIDs.isEmpty,
                   sessionRootIDs.isSubset(of: activeRootIDs)
             else {
@@ -2262,11 +2331,8 @@ final class SQLiteCatalog {
         return nil
     }
 
-    private func cachedSessionRootIDs(
-        sessionID: String,
-        fallback: Set<String>
-    ) throws -> Set<String> {
-        let stored = try withStatement(
+    private func cachedSessionRootIDs(sessionID: String) throws -> Set<String> {
+        try withStatement(
             "SELECT root_id FROM scan_session_roots WHERE scan_session_id = ?",
             bindings: [.text(sessionID)]
         ) { statement in
@@ -2281,7 +2347,6 @@ final class SQLiteCatalog {
             }
             return values
         }
-        return stored.isEmpty ? fallback : stored
     }
 
     func duplicateReviewExpectedResourceEvidence(
@@ -2463,33 +2528,11 @@ final class SQLiteCatalog {
         }
     }
 
-    private func cachedSessionObservationSummary(
-        sessionID: String
-    ) throws -> (resourceCount: Int, rootIDs: Set<String>) {
-        try withStatement(
-            """
-            SELECT root_id, COUNT(*)
-            FROM resources
-            WHERE last_seen_session = ?
-            GROUP BY root_id
-            """,
+    private func cachedSessionResourceCount(sessionID: String) throws -> Int {
+        Int(try queryText(
+            "SELECT CAST(COUNT(*) AS TEXT) FROM resources WHERE last_seen_session = ?",
             bindings: [.text(sessionID)]
-        ) { statement in
-            var count = 0
-            var rootIDs = Set<String>()
-            while true {
-                let result = sqlite3_step(statement)
-                if result == SQLITE_DONE { break }
-                guard result == SQLITE_ROW,
-                      let rootText = sqlite3_column_text(statement, 0)
-                else {
-                    throw sqliteError(sql: "SELECT reusable scan observation summary")
-                }
-                rootIDs.insert(String(cString: rootText))
-                count += Int(sqlite3_column_int64(statement, 1))
-            }
-            return (count, rootIDs)
-        }
+        ) ?? "0") ?? 0
     }
 
     private func cachedSessionExactDuplicateGroupCount(sessionID: String) throws -> Int {
@@ -2527,10 +2570,8 @@ final class SQLiteCatalog {
             sessionID: session.sessionID,
             resourcesByID: resourceRowsByID
         )
-        let livePairStatus = try cachedLiveAssetPairStatus(sessionID: session.sessionID)
         let livePhotos = cachedLivePhotoReports(
-            resources: resourceRows,
-            pairStatusByAssetID: livePairStatus
+            resources: resourceRows
         )
 
         let occurrencesByRoot = Dictionary(grouping: livePhotos.flatMap(\.occurrences), by: \.rootID)
@@ -2569,7 +2610,8 @@ final class SQLiteCatalog {
                 recognizedSidecars: recognizedSidecars,
                 unrecognizedSidecars: max(sidecarCount - recognizedSidecars, 0),
                 metadataProbeFailures: rootResources.count { $0.metadataProbeFailed },
-                sourceFolderSemanticsCaptured: root.provenance == .googleTakeout || root.kind == .archive
+                sourceFolderSemanticsCaptured: root.provenance == .googleTakeout || root.kind == .archive,
+                excludedFileCounts: try excludedFiles(sessionID: session.sessionID, rootID: root.rootID)
             )
         }
         .sorted { ($0.label, $0.rootID) < ($1.label, $1.rootID) }
@@ -2762,37 +2804,8 @@ final class SQLiteCatalog {
         }
     }
 
-    private func cachedLiveAssetPairStatus(
-        sessionID: String
-    ) throws -> [String: LivePhotoOccurrenceStatus] {
-        try withStatement(
-            """
-            SELECT id, pair_status
-            FROM logical_assets
-            WHERE last_seen_session = ? AND kind = 'live_photo'
-            """,
-            bindings: [.text(sessionID)]
-        ) { statement in
-            var values: [String: LivePhotoOccurrenceStatus] = [:]
-            while true {
-                let result = sqlite3_step(statement)
-                if result == SQLITE_DONE { break }
-                guard result == SQLITE_ROW,
-                      let idText = sqlite3_column_text(statement, 0),
-                      let statusText = sqlite3_column_text(statement, 1),
-                      let status = LivePhotoOccurrenceStatus(rawValue: String(cString: statusText))
-                else {
-                    continue
-                }
-                values[String(cString: idText)] = status
-            }
-            return values
-        }
-    }
-
     private func cachedLivePhotoReports(
-        resources: [CachedScanResourceRow],
-        pairStatusByAssetID: [String: LivePhotoOccurrenceStatus]
+        resources: [CachedScanResourceRow]
     ) -> [LivePhotoAssetReport] {
         let liveRows = resources.filter {
             ($0.report.role == .photo || $0.report.role == .pairedVideo)
@@ -2811,11 +2824,7 @@ final class SQLiteCatalog {
                     return LivePhotoOccurrenceReport(
                         rootID: first.rootID,
                         rootLabel: first.rootLabel,
-                        status: cachedLiveOccurrenceStatus(
-                            occurrenceRows,
-                            allAssetRows: assetRows,
-                            aggregatePairStatus: pairStatusByAssetID[assetID]
-                        ),
+                        status: cachedLiveOccurrenceStatus(occurrenceRows),
                         stillCount: stillCount,
                         videoCount: videoCount,
                         resources: occurrenceRows
@@ -2874,9 +2883,7 @@ final class SQLiteCatalog {
     }
 
     private func cachedLiveOccurrenceStatus(
-        _ occurrence: [CachedScanResourceRow],
-        allAssetRows: [CachedScanResourceRow],
-        aggregatePairStatus: LivePhotoOccurrenceStatus?
+        _ occurrence: [CachedScanResourceRow]
     ) -> LivePhotoOccurrenceStatus {
         let stillCount = occurrence.count { $0.report.role == .photo }
         let videos = occurrence.filter { $0.report.role == .pairedVideo }
@@ -2888,36 +2895,12 @@ final class SQLiteCatalog {
             return countStatus
         }
 
-        if let timedStatus = video.timedMetadataStatus {
-            switch timedStatus {
-            case .valid: return .complete
-            case .missing: return .stillImageTimeMissing
-            case .invalid: return .stillImageTimeInvalid
-            case .unreadable, .notApplicable: return .stillImageTimeUnreadable
-            }
+        switch video.timedMetadataStatus {
+        case .valid: return .complete
+        case .missing: return .stillImageTimeMissing
+        case .invalid: return .stillImageTimeInvalid
+        case .unreadable, .notApplicable, nil: return .stillImageTimeUnreadable
         }
-
-        if let aggregatePairStatus, aggregatePairStatus != .complete {
-            switch aggregatePairStatus {
-            case .stillImageTimeMissing, .stillImageTimeInvalid, .stillImageTimeUnreadable:
-                return aggregatePairStatus
-            default:
-                break
-            }
-        }
-
-        if aggregatePairStatus == .complete {
-            let allVideos = allAssetRows.filter { $0.report.role == .pairedVideo }
-            let hashes = allVideos.compactMap(\.exactHash)
-            if hashes.count == allVideos.count, Set(hashes).count == 1 {
-                return .complete
-            }
-        }
-
-        // Catalogs created before resource_live_metadata_status existed cannot
-        // identify which non-identical paired-video variant carried a valid
-        // still-image-time marker. Keep that occurrence out of automatic cleanup.
-        return .stillImageTimeUnreadable
     }
 
     private func cachedRecognizedSidecarCount(
@@ -3188,7 +3171,7 @@ final class SQLiteCatalog {
         }
     }
 
-    private func queryText(_ sql: String, bindings: [SQLiteBinding]) throws -> String? {
+    func queryText(_ sql: String, bindings: [SQLiteBinding]) throws -> String? {
         try withStatement(sql, bindings: bindings) { statement in
             let result = sqlite3_step(statement)
             if result == SQLITE_DONE { return nil }

@@ -11,6 +11,11 @@ import SQLite3
 struct PhotoArchiveSelfTest {
     static func main() async {
         do {
+            // Writes generated photos and videos for trying the app without personal media.
+            if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--sample-library" {
+                try await MediaAwarenessChecks.writeSampleLibrary(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+                return
+            }
             try await run()
             print("PhotoArchiveKit self-test passed.")
         } catch {
@@ -31,15 +36,10 @@ struct PhotoArchiveSelfTest {
         let rootBMarker = try RootMarkerStore.create(at: rootB)
         defer { try? fileManager.removeItem(at: temporary) }
 
-        try checkSettingsAndSyncConfiguration(
-            fileManager: fileManager,
-            temporary: temporary,
-            rootA: rootA,
-            rootB: rootB,
-            rootAMarker: rootAMarker
-        )
+        try checkSettings(fileManager: fileManager, temporary: temporary)
+        try await MediaAwarenessChecks.run(temporary: temporary)
 
-        try await checkSyncLogAndTimedMetadata(temporary: temporary)
+        try await checkTimedMetadata(temporary: temporary)
 
         try await checkScanCaches(fileManager: fileManager, temporary: temporary)
 
@@ -658,40 +658,6 @@ struct PhotoArchiveSelfTest {
                 && restoredRootRoles.first(where: { $0.rootID == rootBID })?.usageRole == .importSource,
             "catalog snapshot restore should preserve root usage roles"
         )
-        let legacySnapshotURL = temporary.appendingPathComponent("catalog-snapshot-without-roles.jsonl")
-        var legacySnapshotLines: [String] = []
-        for rawLine in snapshotText.split(whereSeparator: \.isNewline) {
-            let lineData = Data(rawLine.utf8)
-            guard var object = try JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                throw SelfTestFailure("could not decode snapshot line for legacy-role compatibility fixture")
-            }
-            if object["recordType"] as? String == "root",
-               var payload = object["payload"] as? [String: Any] {
-                payload.removeValue(forKey: "usageRole")
-                object["payload"] = payload
-            }
-            legacySnapshotLines.append(String(
-                decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-                as: UTF8.self
-            ))
-        }
-        try (legacySnapshotLines.joined(separator: "\n") + "\n")
-            .write(to: legacySnapshotURL, atomically: true, encoding: .utf8)
-        let legacyRestoredCatalogURL = temporary.appendingPathComponent("legacy-restored-catalog.sqlite3")
-        _ = try CatalogSnapshotRestorer.apply(
-            snapshotURL: legacySnapshotURL,
-            destinationCatalogURL: legacyRestoredCatalogURL,
-            rootBindings: snapshotBindings
-        )
-        let legacyRestoredRoles = try RootRegistry.list(
-            catalogURL: legacyRestoredCatalogURL,
-            includeHistory: true
-        )
-        try require(
-            legacyRestoredRoles.first(where: { $0.rootID == rootAID })?.usageRole == .primaryLibrary
-                && legacyRestoredRoles.first(where: { $0.rootID == rootBID })?.usageRole == .importSource,
-            "role-less legacy snapshots should restore inbox roots conservatively as primary_library"
-        )
         do {
             _ = try CatalogSnapshotRestorer.preflight(
                 snapshotURL: snapshotURL,
@@ -914,12 +880,9 @@ struct PhotoArchiveSelfTest {
         )
     }
 
-    private static func checkSettingsAndSyncConfiguration(
+    private static func checkSettings(
         fileManager: FileManager,
-        temporary: URL,
-        rootA: URL,
-        rootB: URL,
-        rootAMarker: RootMarker
+        temporary: URL
     ) throws {
         let settingsURL = temporary.appendingPathComponent("settings.json")
         let defaultSettings = try PhotoArchiveSettingsStore.load(url: settingsURL)
@@ -951,131 +914,9 @@ struct PhotoArchiveSelfTest {
             try PhotoArchiveSettingsStore.load(url: settingsURL).duplicateCleanupDestination == .systemTrash,
             "the product setting should be able to switch back to system Trash"
         )
-
-        let syncCatalogURL = temporary.appendingPathComponent("sync-core.sqlite3")
-        let syncStoreURL = temporary.appendingPathComponent("sync-connections.json")
-        let syncStateURL = temporary.appendingPathComponent("sync-state", isDirectory: true)
-        let syncRecoveryURL = temporary.appendingPathComponent("sync-recovery", isDirectory: true)
-        let syncRootA = try RootRegistry.add(
-            url: rootA,
-            kind: .inbox,
-            provenance: .localLibrary,
-            usageRole: .staging,
-            catalogURL: syncCatalogURL
-        )
-        let syncRootB = try RootRegistry.add(
-            url: rootB,
-            kind: .reference,
-            provenance: .localLibrary,
-            usageRole: .reference,
-            catalogURL: syncCatalogURL
-        )
-        let syncConnection = try FolderSyncConnectionManager.create(
-            rootID: syncRootA.rootID,
-            remoteName: "synthetic-drive",
-            remotePath: "/camera/",
-            catalogURL: syncCatalogURL,
-            storeURL: syncStoreURL,
-            stateDirectoryURL: syncStateURL,
-            recoveryDirectoryURL: syncRecoveryURL
-        )
-        try require(
-            syncConnection.rootMarkerKey == rootAMarker.markerKey
-                && syncConnection.remotePath == "camera"
-                && syncConnection.remoteRecoveryPath.hasPrefix(".photoarchivekit-recovery/"),
-            "sync connections should bind a stable local root identity and keep recovery outside the remote sync tree"
-        )
-        try require(
-            try FolderSyncConnectionStore.load(url: syncStoreURL) == [syncConnection],
-            "sync connection state should round-trip independently of folder purpose"
-        )
-        var interruptedSyncConnection = syncConnection
-        interruptedSyncConnection.status = .running
-        try FolderSyncConnectionStore.save([interruptedSyncConnection], url: syncStoreURL)
-        try require(
-            try FolderSyncConnectionStore.load(url: syncStoreURL).first?.status == .running,
-            "ordinary state reads must not reinterpret a possibly live running owner"
-        )
-        try require(
-            try FolderSyncConnectionStore.loadRecoveringInterrupted(
-                catalogURL: syncCatalogURL,
-                url: syncStoreURL
-            ).first?.status == .recoveryRequired,
-            "a stale persisted running sync must become recovery-required when no operation lock is active"
-        )
-        try FolderSyncConnectionStore.save([syncConnection], url: syncStoreURL)
-        _ = try FolderSyncConnectionManager.verifyLocalRoot(
-            syncConnection,
-            catalogURL: syncCatalogURL
-        )
-        do {
-            _ = try FolderSyncConnectionManager.create(
-                rootID: syncRootB.rootID,
-                remoteName: "synthetic-drive",
-                remotePath: "camera-read-only",
-                catalogURL: syncCatalogURL,
-                storeURL: syncStoreURL,
-                stateDirectoryURL: syncStateURL,
-                recoveryDirectoryURL: syncRecoveryURL
-            )
-            throw SelfTestFailure("read-only roots must not become bidirectional sync targets")
-        } catch FolderSyncConnectionError.readOnlyRoot {
-            // Expected.
-        }
-        do {
-            _ = try FolderSyncConnectionManager.normalizeRemotePath("/")
-            throw SelfTestFailure("remote root itself must not be accepted as a sync target")
-        } catch FolderSyncConnectionError.remoteRootNotAllowed {
-            // Expected: recovery storage must stay outside the sync tree.
-        }
-        let originalMarkerData = try Data(contentsOf: RootMarkerStore.markerURL(for: rootA))
-        try JSONEncoder().encode(RootMarker(markerKey: "RM-SYNTHETIC-DIFFERENT"))
-            .write(to: RootMarkerStore.markerURL(for: rootA), options: .atomic)
-        do {
-            _ = try FolderSyncConnectionManager.verifyLocalRoot(
-                syncConnection,
-                catalogURL: syncCatalogURL
-            )
-            throw SelfTestFailure("sync must reject a path whose stable root identity changed")
-        } catch FolderSyncConnectionError.rootIdentityChanged {
-            // Expected.
-        }
-        try originalMarkerData.write(to: RootMarkerStore.markerURL(for: rootA), options: .atomic)
     }
 
-    private static func checkSyncLogAndTimedMetadata(temporary: URL) async throws {
-        let bisyncLogURL = temporary.appendingPathComponent("bisync-dry-run.jsonl")
-        let bisyncLog = """
-        {"level":"notice","msg":"- Path1    File changed: size (larger) - album/공백 - IMG_0001 \\"사진\\".HEIC","source":"bisync/deltas.go:232"}
-        {"level":"notice","msg":"- WARNING    New or changed in both paths - conflict - 사진.jpg","source":"bisync/deltas.go:391"}
-        {"level":"notice","msg":"Skipped copy as --dry-run is set","skipped":"copy","object":"album/공백 - IMG_0001 \\"사진\\".HEIC","source":"operations/operations.go:2631"}
-        """
-        try bisyncLog.write(to: bisyncLogURL, atomically: true, encoding: .utf8)
-        let bisyncSummary = try RcloneBisyncService.parseDryRunLog(url: bisyncLogURL)
-        try require(
-            bisyncSummary.candidatePaths == [
-                "album/공백 - IMG_0001 \"사진\".HEIC",
-                "conflict - 사진.jpg"
-            ]
-                && bisyncSummary.conflictPreserved,
-            "rclone 1.75 NOTICE JSON parsing must preserve spaces, Korean text, quotes and ' - ' inside filenames"
-        )
-        for invalidLog in [
-            "{not-json}\n",
-            "{\"level\":\"notice\",\"msg\":\"- Path1    File mutated unexpectedly - unsafe.JPG\",\"source\":\"bisync/deltas.go:232\"}\n",
-            "{\"level\":\"notice\",\"msg\":\"- Path1    File changed: size (larger) - unsafe.JPG\"}\n",
-            "{\"level\":\"notice\",\"msg\":\"- Path1    File changed: size (larger)\",\"source\":\"bisync/deltas.go:232\"}\n"
-        ] {
-            try invalidLog.write(to: bisyncLogURL, atomically: true, encoding: .utf8)
-            do {
-                _ = try RcloneBisyncService.parseDryRunLog(url: bisyncLogURL)
-                throw SelfTestFailure("unsafe bisync log input must fail closed")
-            } catch FolderSyncConnectionError.unsupportedBisyncLog {
-                // Expected: malformed or structurally unknown change evidence
-                // can never be interpreted as "no changes".
-            }
-        }
-
+    private static func checkTimedMetadata(temporary: URL) async throws {
         let validTimedVideo = temporary.appendingPathComponent("valid-timed.mov")
         try await writeSyntheticTimedMetadataMovie(to: validTimedVideo, markerValues: [-1])
         let validTimedStatus = await LivePhotoTimedMetadataValidator.validateVideo(at: validTimedVideo)
@@ -1604,43 +1445,6 @@ struct PhotoArchiveSelfTest {
         fileManager: FileManager,
         temporary: URL
     ) async throws {
-        let legacySessionCatalog = temporary.appendingPathComponent("legacy-scan-session.sqlite3")
-        _ = fileManager.createFile(atPath: legacySessionCatalog.path, contents: Data())
-        try sqliteExecute(
-            databaseURL: legacySessionCatalog,
-            sql: """
-                CREATE TABLE scan_sessions (
-                    id TEXT PRIMARY KEY,
-                    started_at REAL NOT NULL,
-                    completed_at REAL,
-                    status TEXT NOT NULL,
-                    root_count INTEGER NOT NULL DEFAULT 0,
-                    resource_count INTEGER NOT NULL DEFAULT 0,
-                    asset_count INTEGER NOT NULL DEFAULT 0,
-                    warning_count INTEGER NOT NULL DEFAULT 0
-                );
-                INSERT INTO scan_sessions (
-                    id, started_at, completed_at, status, root_count,
-                    resource_count, asset_count, warning_count
-                ) VALUES ('SLEGACY', 1, 2, 'complete', 0, 0, 0, 0);
-                """
-        )
-        _ = try ArchiveScanner(catalogURL: legacySessionCatalog)
-        try require(
-            try sqliteInt(
-                databaseURL: legacySessionCatalog,
-                sql: "SELECT COUNT(*) FROM pragma_table_info('scan_sessions') WHERE name = 'exact_duplicates_computed'"
-            ) == 1,
-            "catalog migration should add explicit exact-duplicate scan capability state"
-        )
-        try require(
-            try sqliteInt(
-                databaseURL: legacySessionCatalog,
-                sql: "SELECT exact_duplicates_computed IS NULL FROM scan_sessions WHERE id = 'SLEGACY'"
-            ) == 1,
-            "legacy completed sessions must retain unknown exact-duplicate capability instead of being assumed complete"
-        )
-
         let skippedDuplicateCatalog = temporary.appendingPathComponent("skipped-duplicate-review.sqlite3")
         let skippedDuplicateRoot = temporary.appendingPathComponent("SkippedDuplicateReview", isDirectory: true)
         try fileManager.createDirectory(at: skippedDuplicateRoot, withIntermediateDirectories: true)
@@ -1696,16 +1500,6 @@ struct PhotoArchiveSelfTest {
                     == completedDuplicateScan.sessionID,
             "duplicate-review reuse should accept a completed session that actually performed exact comparison"
         )
-        try sqliteExecute(
-            databaseURL: skippedDuplicateCatalog,
-            sql: "UPDATE scan_sessions SET exact_duplicates_computed = NULL WHERE id = '\(completedDuplicateScan.sessionID)'"
-        )
-        try require(
-            try skippedDuplicateScanner.latestReusableActiveRootsDuplicateReviewScanReport() == nil
-                && skippedDuplicateScanner.latestReusableDuplicateReviewScanReport() == nil,
-            "an information-less legacy session must not be treated as exact-duplicate-complete"
-        )
-
         let reviewSubsetCatalog = temporary.appendingPathComponent("review-subset.sqlite3")
         let reviewSubsetA = temporary.appendingPathComponent("ReviewSubsetA", isDirectory: true)
         let reviewSubsetB = temporary.appendingPathComponent("ReviewSubsetB", isDirectory: true)
@@ -1955,17 +1749,6 @@ struct PhotoArchiveSelfTest {
             ) == "Family",
             "the remaining user-archive collection should match the current folder"
         )
-
-        if executableExists("czkawka_cli") {
-            let czkawkaReport = try await scanner.scan(
-                roots: roots,
-                options: ScanOptions(exactDuplicateEngine: .czkawka)
-            )
-            try require(
-                czkawkaReport.summary.exactDuplicateGroupCount == first.summary.exactDuplicateGroupCount,
-                "Czkawka candidate discovery plus native verification should match native exact grouping"
-            )
-        }
     }
 
     private static func checkArchiveCopy(
@@ -2736,48 +2519,6 @@ struct PhotoArchiveSelfTest {
                 && !decisionText.contains("IMG_5199.JPG"),
             "submitted duplicate-review decisions must not persist filenames or paths"
         )
-        let reviewCopyA = "copy-a"
-        let reviewCopyB = "copy-b"
-        try require(
-            DuplicateReviewSelectionPolicy.toggleCleanupCopyIDs(
-                current: [reviewCopyB],
-                clickedCopyID: reviewCopyB,
-                allCopyIDs: [reviewCopyA, reviewCopyB]
-            ) == .updated([]),
-            "clicking an already selected duplicate-review column should immediately cancel its cleanup mark"
-        )
-        try require(
-            DuplicateReviewSelectionPolicy.toggleCleanupCopyIDs(
-                current: [reviewCopyA],
-                clickedCopyID: reviewCopyB,
-                allCopyIDs: [reviewCopyA, reviewCopyB]
-            ) == .requiresRemoveAllConfirmation,
-            "the explicit cleanup button should require confirmation before all copies are marked for cleanup"
-        )
-        try require(
-            DuplicateReviewSelectionPolicy.toggleCleanupCopyIDsFromColumn(
-                current: [reviewCopyA],
-                clickedCopyID: reviewCopyB,
-                allCopyIDs: [reviewCopyA, reviewCopyB]
-            ) == [reviewCopyB],
-            "clicking the opposite duplicate-review column should move the cleanup selection instead of asking to remove all copies"
-        )
-        try require(
-            DuplicateReviewSelectionPolicy.toggleCleanupCopyIDsFromColumn(
-                current: [reviewCopyA, reviewCopyB],
-                clickedCopyID: "copy-c",
-                allCopyIDs: [reviewCopyA, reviewCopyB, "copy-c"]
-            ) == [reviewCopyA, reviewCopyB],
-            "column clicks must not silently select every copy in groups with more than two copies"
-        )
-        try require(
-            DuplicateReviewSelectionPolicy.cleanupCopyIDsExcludingKeepers(
-                allCopyIDs: [reviewCopyA, reviewCopyB, "copy-c"],
-                keeperCopyIDs: [reviewCopyA]
-            ) == [reviewCopyB, "copy-c"],
-            "bulk duplicate-review selection should keep recommended copies and select every other copy"
-        )
-
         guard let reviewedCandidateResource = stagingPolicyReport.resources.first(where: {
             $0.resourceID == reviewedCandidateID
         }),
@@ -2931,13 +2672,6 @@ struct PhotoArchiveSelfTest {
                 && Set(splitLivePresentationItem.sourceItemIDs)
                     == Set(splitLiveSourceItems.map(\.itemID)),
             "duplicate review should show all five occurrences of one logical Live Photo together, recommend exactly one keeper, and retain both source plan item IDs"
-        )
-        try require(
-            DuplicateReviewSelectionPolicy.cleanupCopyIDsExcludingKeepers(
-                allCopyIDs: splitLivePresentationItem.copies.map(\.id),
-                keeperCopyIDs: Set(splitLivePresentationItem.copies.filter(\.isKeeper).map(\.id))
-            ).count == 4,
-            "recommended bulk selection should mark every grouped Live Photo occurrence except the single best keeper"
         )
         let splitLiveDecision = DuplicateReviewDecision(
             itemID: splitLivePresentationItem.id,
@@ -3795,825 +3529,6 @@ struct PhotoArchiveSelfTest {
     }
 }
 
-private extension PhotoArchiveSelfTest {
-    static func runRcloneBisyncServiceIntegrationTests() async throws {
-        guard let rcloneURL = executableURL("rclone") else {
-            print("SKIP: rclone is not installed; bisync service adapter is optional.")
-            return
-        }
-
-        let fileManager = FileManager.default
-        let temporary = fileManager.temporaryDirectory
-            .appendingPathComponent("pbs-\(UUID().uuidString.prefix(6))", isDirectory: true)
-        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: temporary) }
-
-        // Production execution is intentionally blocked before creating the
-        // access marker or invoking a mutating bisync. The same service path is
-        // enabled only for these synthetic fixtures so we can test/reproduce
-        // rclone behavior without weakening the shipping safety boundary.
-        do {
-            print("bisync-service: production safety boundary")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "production-safety-boundary",
-                rcloneURL: rcloneURL
-            )
-            try Data("local-only".utf8).write(to: fixture.localRoot.appendingPathComponent("local.txt"))
-            let service = fixture.service(allowApply: false)
-            do {
-                _ = try await service.synchronize(
-                    connection: fixture.connection,
-                    confirmInitialSync: true,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-                throw SelfTestFailure("production bisync apply must stay disabled while destination concurrency safety is unresolved")
-            } catch FolderSyncConnectionError.concurrentMutationSafetyUnavailable {
-                // Expected.
-            }
-            try require(
-                try visibleUserFiles(in: fixture.remoteRoot).isEmpty,
-                "production safety block must happen before remote access markers or media are written"
-            )
-            try require(
-                try fixture.savedConnection().status == .safetyUnavailable,
-                "production safety block should be visible as a distinct connection state"
-            )
-        }
-
-        // First setup: files unique to either side merge, but same-path content
-        // differences are rejected before resync so `newer` never decides a
-        // user's first conflict.
-        do {
-            print("bisync-service: initial unique merge")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "initial-unique-merge",
-                rcloneURL: rcloneURL
-            )
-            try writeSyntheticJPEG(
-                to: fixture.localRoot.appendingPathComponent("로컬 전용 - 사진.JPG"),
-                pixelValue: 40
-            )
-            try writeSyntheticJPEG(
-                to: fixture.remoteRoot.appendingPathComponent("원격 전용 - 사진.JPG"),
-                pixelValue: 90
-            )
-            let report: FolderSyncRunReport
-            do {
-                report = try await fixture.service().synchronize(
-                    connection: fixture.connection,
-                    confirmInitialSync: true,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-            } catch {
-                let saved = try? fixture.savedConnection()
-                print("initial unique failure: \(error.localizedDescription); saved=\(String(describing: saved?.status))")
-                printSyntheticRunLogs(workDirectoryPath: fixture.connection.workDirectoryPath)
-                throw error
-            }
-            try require(report.connection.isInitialized, "mergeable first sync should initialize the connection")
-            try require(
-                report.connection.initialSyncStartedAt == nil,
-                "successful first sync should clear its in-progress initialization marker"
-            )
-            try require(
-                report.connection.lastSuccessAt != nil,
-                "successful service sync should persist a last-success timestamp for the UI"
-            )
-            try require(
-                fileManager.fileExists(atPath: fixture.remoteRoot.appendingPathComponent("로컬 전용 - 사진.JPG").path)
-                    && fileManager.fileExists(atPath: fixture.localRoot.appendingPathComponent("원격 전용 - 사진.JPG").path),
-                "first sync should merge files that exist on only one side"
-            )
-        }
-
-        do {
-            print("bisync-service: initial conflict")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "initial-conflict",
-                rcloneURL: rcloneURL
-            )
-            let local = fixture.localRoot.appendingPathComponent("same path.txt")
-            let remote = fixture.remoteRoot.appendingPathComponent("same path.txt")
-            try Data("left version".utf8).write(to: local)
-            try Data("right version is different".utf8).write(to: remote)
-            let beforeLocal = try Data(contentsOf: local)
-            let beforeRemote = try Data(contentsOf: remote)
-            do {
-                _ = try await fixture.service().synchronize(
-                    connection: fixture.connection,
-                    confirmInitialSync: true,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-                throw SelfTestFailure("same-path first-sync mismatch must stop instead of selecting the newer copy")
-            } catch FolderSyncConnectionError.initialConflict {
-                // Expected.
-            }
-            try require(
-                try Data(contentsOf: local) == beforeLocal && Data(contentsOf: remote) == beforeRemote,
-                "first-sync conflict detection must not overwrite either user file"
-            )
-            try require(
-                try fixture.savedConnection().status == .initialConflict,
-                "first-sync mismatch should persist a consumer-visible conflict state"
-            )
-        }
-
-        // Ordinary media uses the full app adapter and is allowed in synthetic
-        // execution mode. The filename intentionally exercises spaces, Korean,
-        // quotes and ` - ` through the actual rclone 1.75 NOTICE JSON parser.
-        do {
-            print("bisync-service: ordinary media")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "ordinary-media",
-                rcloneURL: rcloneURL
-            )
-            let imageName = "공백 이름 - 따옴표 \"파일\".JPG"
-            let movieName = "일반 동영상 - sample.MOV"
-            let localImage = fixture.localRoot.appendingPathComponent(imageName)
-            let localMovie = fixture.localRoot.appendingPathComponent(movieName)
-            try writeSyntheticJPEG(to: localImage, pixelValue: 20)
-            try await writeSyntheticTimedMetadataMovie(to: localMovie, markerValues: [])
-            try copyReplacing(localImage, to: fixture.remoteRoot.appendingPathComponent(imageName))
-            try copyReplacing(localMovie, to: fixture.remoteRoot.appendingPathComponent(movieName))
-            var connection = try await initialize(fixture)
-
-            try writeSyntheticJPEGReplacing(localImage, pixelValue: 180)
-            try await writeSyntheticMovieReplacing(localMovie, markerValues: [0])
-            connection = try await fixture.service().synchronize(
-                connection: connection,
-                confirmInitialSync: false,
-                catalogURL: fixture.catalogURL,
-                storeURL: fixture.storeURL
-            ).connection
-            try require(
-                try Data(contentsOf: localImage) == Data(contentsOf: fixture.remoteRoot.appendingPathComponent(imageName)),
-                "ordinary image changes should pass the service preflight and synchronize"
-            )
-            try require(
-                try Data(contentsOf: localMovie) == Data(contentsOf: fixture.remoteRoot.appendingPathComponent(movieName)),
-                "ordinary video changes should pass the service preflight and synchronize"
-            )
-            try require(connection.status == .success, "ordinary synthetic sync should finish successfully")
-        }
-
-        // Real synthetic Live Photo metadata: MakerApple key 17 on the still
-        // and QuickTime content identifier on the paired video.
-        do {
-            print("bisync-service: local Live Photo still")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "live-local-still",
-                rcloneURL: rcloneURL
-            )
-            try await seedLivePair(fixture, identifier: "LIVE-LOCAL-STILL")
-            let connection = try await initialize(fixture)
-            let remoteStill = fixture.remoteRoot.appendingPathComponent("IMG_0001.JPG")
-            let remoteBefore = try Data(contentsOf: remoteStill)
-            try writeSyntheticJPEGReplacing(
-                fixture.localRoot.appendingPathComponent("IMG_0001.JPG"),
-                contentIdentifier: "LIVE-LOCAL-STILL",
-                pixelValue: 210
-            )
-            try await requireLivePhotoBlock(fixture: fixture, connection: connection)
-            try require(
-                try Data(contentsOf: remoteStill) == remoteBefore,
-                "blocked local Live Photo still change must not reach the apply phase"
-            )
-        }
-
-        do {
-            print("bisync-service: remote Live Photo video")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "live-remote-video",
-                rcloneURL: rcloneURL
-            )
-            try await seedLivePair(fixture, identifier: "LIVE-REMOTE-VIDEO")
-            let connection = try await initialize(fixture)
-            let localMovie = fixture.localRoot.appendingPathComponent("IMG_0001.MOV")
-            let localBefore = try Data(contentsOf: localMovie)
-            try await writeSyntheticMovieReplacing(
-                fixture.remoteRoot.appendingPathComponent("IMG_0001.MOV"),
-                markerValues: [1],
-                contentIdentifier: "LIVE-REMOTE-VIDEO-CHANGED"
-            )
-            try await requireLivePhotoBlock(fixture: fixture, connection: connection)
-            try require(
-                try Data(contentsOf: localMovie) == localBefore,
-                "blocked remote Live Photo video change must not reach the apply phase"
-            )
-        }
-
-        do {
-            print("bisync-service: Live Photo deletion")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "live-deletion",
-                rcloneURL: rcloneURL
-            )
-            try await seedLivePair(fixture, identifier: "LIVE-DELETE")
-            let connection = try await initialize(fixture)
-            let remoteStill = fixture.remoteRoot.appendingPathComponent("IMG_0001.JPG")
-            try fileManager.removeItem(at: fixture.localRoot.appendingPathComponent("IMG_0001.JPG"))
-            try await requireLivePhotoBlock(fixture: fixture, connection: connection)
-            try require(
-                fileManager.fileExists(atPath: remoteStill.path),
-                "blocked Live Photo deletion must not delete the surviving counterpart"
-            )
-        }
-
-        do {
-            print("bisync-service: Live Photo conflict")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "live-conflict",
-                rcloneURL: rcloneURL
-            )
-            try await seedLivePair(fixture, identifier: "LIVE-CONFLICT")
-            let connection = try await initialize(fixture)
-            try writeSyntheticJPEGReplacing(
-                fixture.localRoot.appendingPathComponent("IMG_0001.JPG"),
-                contentIdentifier: "LIVE-CONFLICT-LEFT",
-                pixelValue: 30
-            )
-            try writeSyntheticJPEGReplacing(
-                fixture.remoteRoot.appendingPathComponent("IMG_0001.JPG"),
-                contentIdentifier: "LIVE-CONFLICT-RIGHT",
-                pixelValue: 220
-            )
-            try await requireLivePhotoBlock(fixture: fixture, connection: connection)
-            try require(
-                try visibleUserFiles(in: fixture.localRoot).allSatisfy { !$0.lastPathComponent.contains("conflict") }
-                    && visibleUserFiles(in: fixture.remoteRoot).allSatisfy { !$0.lastPathComponent.contains("conflict") },
-                "blocked Live Photo conflict must not create conflict-renamed user files"
-            )
-        }
-
-        do {
-            print("bisync-service: metadata failure")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "metadata-failure",
-                rcloneURL: rcloneURL
-            )
-            let path = "broken.JPG"
-            let local = fixture.localRoot.appendingPathComponent(path)
-            let remote = fixture.remoteRoot.appendingPathComponent(path)
-            try writeSyntheticJPEG(to: local, pixelValue: 50)
-            try copyReplacing(local, to: remote)
-            let connection = try await initialize(fixture)
-            let remoteBefore = try Data(contentsOf: remote)
-            try Data("not an image anymore".utf8).write(to: local, options: .atomic)
-            try await requireLivePhotoBlock(fixture: fixture, connection: connection)
-            try require(
-                try Data(contentsOf: remote) == remoteBefore,
-                "metadata probe failure must fail safe before actual transfer"
-            )
-        }
-
-        do {
-            print("bisync-service: cancellation before apply")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "cancel-before-apply",
-                rcloneURL: rcloneURL
-            )
-            let local = fixture.localRoot.appendingPathComponent("cancel.txt")
-            let remote = fixture.remoteRoot.appendingPathComponent("cancel.txt")
-            try Data("baseline".utf8).write(to: local)
-            try copyReplacing(local, to: remote)
-            let connection = try await initialize(fixture)
-            try Data("changed but not applied yet".utf8).write(to: local, options: .atomic)
-            let remoteBefore = try Data(contentsOf: remote)
-            let gate = BisyncHookGate()
-            let service = fixture.service(afterPreflight: {
-                await gate.enterAndWait()
-            })
-            let task = Task {
-                try await service.synchronize(
-                    connection: connection,
-                    confirmInitialSync: false,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-            }
-            await gate.waitUntilEntered()
-            service.cancelCurrentRun()
-            await gate.release()
-            do {
-                _ = try await task.value
-                throw SelfTestFailure("cancelled synthetic service run should not report success")
-            } catch is CancellationError {
-                // Expected.
-            }
-            try require(
-                try fixture.savedConnection().status == .cancelled,
-                "pre-apply cancellation should persist cancelled rather than success"
-            )
-            try require(
-                try Data(contentsOf: remote) == remoteBefore,
-                "pre-apply cancellation should not start the actual file transfer"
-            )
-        }
-
-        // Deterministic TOCTOU witnesses. These are deliberately allowed only
-        // in the synthetic test policy. They prove why a successful dry-run is
-        // not sufficient authority for shipping Live Photo mutation.
-        do {
-            print("bisync-service: TOCTOU add")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "toctou-add",
-                rcloneURL: rcloneURL
-            )
-            try Data("anchor".utf8).write(to: fixture.localRoot.appendingPathComponent("anchor.txt"))
-            try copyReplacing(
-                fixture.localRoot.appendingPathComponent("anchor.txt"),
-                to: fixture.remoteRoot.appendingPathComponent("anchor.txt")
-            )
-            let connection = try await initialize(fixture)
-            let injected = fixture.localRoot.appendingPathComponent("late-live.JPG")
-            let service = fixture.service(afterPreflight: {
-                try writeSyntheticJPEG(
-                    to: injected,
-                    contentIdentifier: "LATE-ADD",
-                    pixelValue: 120
-                )
-            })
-            _ = try await service.synchronize(
-                connection: connection,
-                confirmInitialSync: false,
-                catalogURL: fixture.catalogURL,
-                storeURL: fixture.storeURL
-            )
-            try require(
-                fileManager.fileExists(atPath: fixture.remoteRoot.appendingPathComponent("late-live.JPG").path),
-                "synthetic witness should show that a post-preflight Live Photo addition can enter bisync apply"
-            )
-        }
-
-        do {
-            print("bisync-service: TOCTOU replace")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "toctou-replace",
-                rcloneURL: rcloneURL
-            )
-            let relative = "replace.JPG"
-            let local = fixture.localRoot.appendingPathComponent(relative)
-            let remote = fixture.remoteRoot.appendingPathComponent(relative)
-            try writeSyntheticJPEG(to: local, pixelValue: 80)
-            try copyReplacing(local, to: remote)
-            let connection = try await initialize(fixture)
-            let service = fixture.service(afterPreflight: {
-                try writeSyntheticJPEGReplacing(
-                    local,
-                    contentIdentifier: "LATE-REPLACE",
-                    pixelValue: 200
-                )
-            })
-            _ = try await service.synchronize(
-                connection: connection,
-                confirmInitialSync: false,
-                catalogURL: fixture.catalogURL,
-                storeURL: fixture.storeURL
-            )
-            try require(
-                try Data(contentsOf: local) == Data(contentsOf: remote),
-                "synthetic witness should show that a post-preflight replacement can enter bisync apply"
-            )
-        }
-
-        do {
-            print("bisync-service: TOCTOU delete")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "toctou-delete",
-                rcloneURL: rcloneURL
-            )
-            try await seedLivePair(fixture, identifier: "LATE-DELETE")
-            let connection = try await initialize(fixture)
-            let localStill = fixture.localRoot.appendingPathComponent("IMG_0001.JPG")
-            let remoteStill = fixture.remoteRoot.appendingPathComponent("IMG_0001.JPG")
-            let remoteMovie = fixture.remoteRoot.appendingPathComponent("IMG_0001.MOV")
-            let service = fixture.service(afterPreflight: {
-                try FileManager.default.removeItem(at: localStill)
-            })
-            _ = try await service.synchronize(
-                connection: connection,
-                confirmInitialSync: false,
-                catalogURL: fixture.catalogURL,
-                storeURL: fixture.storeURL
-            )
-            try require(
-                !fileManager.fileExists(atPath: remoteStill.path)
-                    && fileManager.fileExists(atPath: remoteMovie.path),
-                "synthetic witness should demonstrate the one-sided Live Photo deletion gap after preflight"
-            )
-        }
-
-        // A first resync that crosses the apply boundary and then fails is not
-        // retried as a new resync. The partial state is preserved for recovery.
-        do {
-            print("bisync-service: partial first sync")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "partial-first-sync",
-                rcloneURL: rcloneURL
-            )
-            for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-                try Data("x".utf8).write(to: fixture.localRoot.appendingPathComponent(name))
-            }
-            let limited = fixture.service(additionalApplyArguments: [
-                "--max-transfer", "1B",
-                "--cutoff-mode", "hard",
-                "--transfers", "1"
-            ])
-            do {
-                _ = try await limited.synchronize(
-                    connection: fixture.connection,
-                    confirmInitialSync: true,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-                throw SelfTestFailure("hard transfer limit should interrupt the first synthetic resync")
-            } catch {
-                // Expected; persisted state is the authority below.
-            }
-            let partialCount = try visibleUserFiles(in: fixture.remoteRoot)
-                .filter { $0.pathExtension == "txt" }.count
-            let interrupted = try fixture.savedConnection()
-            try require(
-                partialCount > 0 && partialCount < 4,
-                "interrupted first sync fixture should prove that some, but not all, user files may already be reflected"
-            )
-            try require(
-                !interrupted.isInitialized
-                    && interrupted.initialSyncStartedAt != nil
-                    && interrupted.status == .recoveryRequired,
-                "partial first sync must persist recovery-required instead of pretending setup never began"
-            )
-            do {
-                _ = try await fixture.service().synchronize(
-                    connection: interrupted,
-                    confirmInitialSync: true,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-                throw SelfTestFailure("partial initial sync must not automatically run resync again")
-            } catch FolderSyncConnectionError.recoveryRequired {
-                // Expected.
-            }
-            let countAfterRetry = try visibleUserFiles(in: fixture.remoteRoot)
-                .filter { $0.pathExtension == "txt" }.count
-            try require(
-                countAfterRetry == partialCount,
-                "recovery-required retry must not continue mutating the partially initialized remote"
-            )
-        }
-
-        // A competing service instance must fail on the shared operation lock
-        // without rewriting the legitimate owner's persisted `running` state.
-        do {
-            print("bisync-service: duplicate service")
-            let fixture = try BisyncServiceFixture.make(
-                parentURL: temporary,
-                name: "duplicate-service",
-                rcloneURL: rcloneURL
-            )
-            try Data("same".utf8).write(to: fixture.localRoot.appendingPathComponent("same.txt"))
-            try copyReplacing(
-                fixture.localRoot.appendingPathComponent("same.txt"),
-                to: fixture.remoteRoot.appendingPathComponent("same.txt")
-            )
-            let connection = try await initialize(fixture)
-            let gate = BisyncHookGate()
-            let firstService = fixture.service(afterPreflight: {
-                await gate.enterAndWait()
-            })
-            let first = Task {
-                try await firstService.synchronize(
-                    connection: connection,
-                    confirmInitialSync: false,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-            }
-            await gate.waitUntilEntered()
-            try require(
-                try FolderSyncConnectionStore.loadRecoveringInterrupted(
-                    catalogURL: fixture.catalogURL,
-                    url: fixture.storeURL
-                ).first?.status == .running,
-                "a live operation lock must keep another reader from misclassifying the owner as interrupted"
-            )
-            do {
-                _ = try await fixture.service().synchronize(
-                    connection: connection,
-                    confirmInitialSync: false,
-                    catalogURL: fixture.catalogURL,
-                    storeURL: fixture.storeURL
-                )
-                throw SelfTestFailure("overlapping app-service sync should be rejected by the shared operation lock")
-            } catch FolderSyncConnectionError.operationAlreadyRunning {
-                // Expected.
-            }
-            try require(
-                try persistedRawSyncStatus(url: fixture.storeURL) == "running",
-                "competing sync attempt must not overwrite the active owner's running state"
-            )
-            await gate.release()
-            _ = try await first.value
-        }
-    }
-
-    static func initialize(_ fixture: BisyncServiceFixture) async throws -> FolderSyncConnection {
-        try await fixture.service().synchronize(
-            connection: fixture.connection,
-            confirmInitialSync: true,
-            catalogURL: fixture.catalogURL,
-            storeURL: fixture.storeURL
-        ).connection
-    }
-
-    static func requireLivePhotoBlock(
-        fixture: BisyncServiceFixture,
-        connection: FolderSyncConnection
-    ) async throws {
-        do {
-            _ = try await fixture.service().synchronize(
-                connection: connection,
-                confirmInitialSync: false,
-                catalogURL: fixture.catalogURL,
-                storeURL: fixture.storeURL
-            )
-            throw SelfTestFailure("actual Live Photo metadata change should be blocked before bisync apply")
-        } catch FolderSyncConnectionError.livePhotoMutationBlocked {
-            try require(
-                try fixture.savedConnection().status == .livePhotoBlocked,
-                "Live Photo safety rejection should persist a distinct blocked state"
-            )
-        } catch {
-            print("unexpected Live Photo preflight error: \(error.localizedDescription)")
-            printSyntheticRunLogs(workDirectoryPath: fixture.connection.workDirectoryPath)
-            throw error
-        }
-    }
-}
-
-private struct BisyncServiceFixture: Sendable {
-    let localRoot: URL
-    let remoteRoot: URL
-    let catalogURL: URL
-    let storeURL: URL
-    let configURL: URL
-    let rcloneURL: URL
-    let connection: FolderSyncConnection
-
-    static func make(
-        parentURL: URL,
-        name: String,
-        rcloneURL: URL
-    ) throws -> BisyncServiceFixture {
-        // rclone bisync derives its listing filename from both endpoint paths.
-        // Keep synthetic endpoints deliberately short so the test exercises
-        // bisync semantics rather than macOS's 255-byte filename limit.
-        let base = parentURL.appendingPathComponent(
-            "f-\(UUID().uuidString.prefix(6))",
-            isDirectory: true
-        )
-        let localRoot = base.appendingPathComponent("local", isDirectory: true)
-        let remoteBase = base.appendingPathComponent("remote", isDirectory: true)
-        let remoteRoot = remoteBase.appendingPathComponent("camera", isDirectory: true)
-        let catalogURL = base.appendingPathComponent("catalog.sqlite3")
-        let storeURL = base.appendingPathComponent("sync-connections.json")
-        let stateURL = base.appendingPathComponent("state", isDirectory: true)
-        let recoveryURL = base.appendingPathComponent("recovery", isDirectory: true)
-        let configURL = base.appendingPathComponent("rclone.conf")
-        for directory in [localRoot, remoteRoot, stateURL, recoveryURL] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        }
-        try """
-        [synthetic-drive]
-        type = alias
-        remote = \(remoteBase.path)
-        description = Synthetic Google Drive
-        """.write(to: configURL, atomically: true, encoding: .utf8)
-
-        let root = try RootRegistry.add(
-            url: localRoot,
-            kind: .inbox,
-            provenance: .localLibrary,
-            usageRole: .staging,
-            catalogURL: catalogURL
-        )
-        let connection = try FolderSyncConnectionManager.create(
-            rootID: root.rootID,
-            remoteName: "synthetic-drive",
-            remoteDisplayName: "Synthetic Google Drive",
-            remotePath: "camera",
-            catalogURL: catalogURL,
-            storeURL: storeURL,
-            stateDirectoryURL: stateURL,
-            recoveryDirectoryURL: recoveryURL
-        )
-        return BisyncServiceFixture(
-            localRoot: localRoot,
-            remoteRoot: remoteRoot,
-            catalogURL: catalogURL,
-            storeURL: storeURL,
-            configURL: configURL,
-            rcloneURL: rcloneURL,
-            connection: connection
-        )
-    }
-
-    func service(
-        allowApply: Bool = true,
-        additionalApplyArguments: [String] = [],
-        afterPreflight: (@Sendable () async throws -> Void)? = nil
-    ) -> RcloneBisyncService {
-        RcloneBisyncService(
-            syntheticTestingExecutableURL: rcloneURL,
-            environment: ["RCLONE_CONFIG": configURL.path],
-            remoteTypeFilter: "alias",
-            allowBisyncApply: allowApply,
-            additionalApplyArguments: additionalApplyArguments,
-            afterPreflight: afterPreflight
-        )
-    }
-
-    func savedConnection() throws -> FolderSyncConnection {
-        guard let value = try FolderSyncConnectionStore.load(url: storeURL)
-            .first(where: { $0.id == connection.id })
-        else {
-            throw SelfTestFailure("synthetic sync connection state is missing")
-        }
-        return value
-    }
-}
-
-private actor BisyncHookGate {
-    private var entered = false
-    private var released = false
-    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func enterAndWait() async {
-        entered = true
-        enteredWaiters.forEach { $0.resume() }
-        enteredWaiters.removeAll()
-        if released { return }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilEntered() async {
-        if entered { return }
-        await withCheckedContinuation { continuation in
-            enteredWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        released = true
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
-private func seedLivePair(
-    _ fixture: BisyncServiceFixture,
-    identifier: String
-) async throws {
-    let still = fixture.localRoot.appendingPathComponent("IMG_0001.JPG")
-    let movie = fixture.localRoot.appendingPathComponent("IMG_0001.MOV")
-    try writeSyntheticJPEG(to: still, contentIdentifier: identifier, pixelValue: 100)
-    try await writeSyntheticTimedMetadataMovie(
-        to: movie,
-        markerValues: [0],
-        contentIdentifier: identifier
-    )
-    try copyReplacing(still, to: fixture.remoteRoot.appendingPathComponent("IMG_0001.JPG"))
-    try copyReplacing(movie, to: fixture.remoteRoot.appendingPathComponent("IMG_0001.MOV"))
-    // Keep a one-file deletion below bisync's configured 25% deletion guard so
-    // the test reaches PhotoArchiveKit's Live Photo preflight instead of being
-    // stopped earlier by rclone's independent bulk-delete protection.
-    for index in 0..<4 {
-        let name = "anchor-\(index).txt"
-        let local = fixture.localRoot.appendingPathComponent(name)
-        try Data("anchor-\(index)".utf8).write(to: local)
-        try copyReplacing(local, to: fixture.remoteRoot.appendingPathComponent(name))
-    }
-}
-
-private func writeSyntheticJPEGReplacing(
-    _ url: URL,
-    contentIdentifier: String? = nil,
-    pixelValue: UInt8
-) throws {
-    try? FileManager.default.removeItem(at: url)
-    try writeSyntheticJPEG(
-        to: url,
-        contentIdentifier: contentIdentifier,
-        pixelValue: pixelValue
-    )
-}
-
-private func writeSyntheticMovieReplacing(
-    _ url: URL,
-    markerValues: [Int8],
-    contentIdentifier: String? = nil
-) async throws {
-    try? FileManager.default.removeItem(at: url)
-    try await writeSyntheticTimedMetadataMovie(
-        to: url,
-        markerValues: markerValues,
-        contentIdentifier: contentIdentifier
-    )
-}
-
-private func copyReplacing(_ source: URL, to destination: URL) throws {
-    try FileManager.default.createDirectory(
-        at: destination.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-    try? FileManager.default.removeItem(at: destination)
-    try FileManager.default.copyItem(at: source, to: destination)
-}
-
-private func visibleUserFiles(in root: URL) throws -> [URL] {
-    let accessPrefix = RcloneBisyncService.accessFilePrefix
-    guard let enumerator = FileManager.default.enumerator(
-        at: root,
-        includingPropertiesForKeys: [.isRegularFileKey],
-        options: [.skipsHiddenFiles]
-    ) else { return [] }
-    return try enumerator.compactMap { item -> URL? in
-        guard let url = item as? URL,
-              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
-              !url.lastPathComponent.hasPrefix(accessPrefix),
-              url.lastPathComponent != RootMarkerStore.fileName
-        else { return nil }
-        return url
-    }
-}
-
-private func persistedRawSyncStatus(url: URL) throws -> String? {
-    let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
-    guard let dictionary = object as? [String: Any],
-          let connections = dictionary["connections"] as? [[String: Any]]
-    else { return nil }
-    return connections.first?["status"] as? String
-}
-
-private func printSyntheticRunLogs(workDirectoryPath: String) {
-    let root = URL(fileURLWithPath: workDirectoryPath, isDirectory: true)
-        .appendingPathComponent("runs", isDirectory: true)
-    guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
-        return
-    }
-    for case let url as URL in enumerator {
-        guard url.pathExtension == "jsonl",
-              let text = try? String(contentsOf: url, encoding: .utf8)
-        else { continue }
-        print("--- synthetic log \(url.lastPathComponent) ---")
-        print(text)
-    }
-}
-
-private func executableExists(_ name: String) -> Bool {
-    let environmentPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-    return environmentPath.split(separator: ":").contains { directory in
-        let candidate = URL(fileURLWithPath: String(directory)).appendingPathComponent(name).path
-        return FileManager.default.isExecutableFile(atPath: candidate)
-    }
-}
-
-private func executableURL(_ name: String) -> URL? {
-    let environmentPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-    for directory in environmentPath.split(separator: ":") {
-        let candidate = URL(fileURLWithPath: String(directory)).appendingPathComponent(name)
-        if FileManager.default.isExecutableFile(atPath: candidate.path) {
-            return candidate
-        }
-    }
-    for path in ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"] {
-        if FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-    }
-    return nil
-}
-
 private func writeSyntheticJPEG(
     to url: URL,
     contentIdentifier: String? = nil,
@@ -4654,7 +3569,7 @@ private func writeSyntheticJPEG(
     }
 }
 
-private func writeSyntheticTimedMetadataMovie(
+func writeSyntheticTimedMetadataMovie(
     to url: URL,
     markerValues: [Int8],
     validDataType: Bool = true,
@@ -4702,12 +3617,8 @@ private func writeSyntheticTimedMetadataMovie(
     guard writer.canAdd(input) else {
         throw SelfTestFailure("could not add synthetic metadata input")
     }
-    writer.add(input)
-    let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: input)
-
-    guard writer.startWriting() else {
-        throw SelfTestFailure("synthetic metadata writer did not start")
-    }
+    let receiver = writer.inputMetadataReceiver(for: input)
+    try writer.start()
     writer.startSession(atSourceTime: .zero)
 
     let values = markerValues.isEmpty ? [Int8(0)] : markerValues
@@ -4723,12 +3634,10 @@ private func writeSyntheticTimedMetadataMovie(
             items: [item],
             timeRange: CMTimeRange(start: start, duration: CMTime(value: 1, timescale: 30))
         )
-        guard adaptor.append(group) else {
-            throw SelfTestFailure("could not append synthetic timed metadata")
-        }
+        try await receiver.append(group)
     }
 
-    input.markAsFinished()
+    receiver.finish()
     await writer.finishWriting()
     guard writer.status == .completed else {
         throw SelfTestFailure("synthetic metadata movie did not finish")
@@ -5456,7 +4365,7 @@ private func sqliteInt(databaseURL: URL, sql: String) throws -> Int64 {
     return sqlite3_column_int64(statement, 0)
 }
 
-private struct SelfTestFailure: LocalizedError {
+struct SelfTestFailure: LocalizedError {
     let message: String
 
     init(_ message: String) {

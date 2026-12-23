@@ -10,9 +10,6 @@ enum PhotoArchiveOperationLockError: LocalizedError {
 }
 
 /// Cross-process advisory lock shared by scans and filesystem mutations.
-///
-/// The filename intentionally preserves the existing `.scan.lock` location so
-/// older builds and newer builds still exclude each other.
 final class PhotoArchiveOperationLock {
     private let descriptor: Int32
 

@@ -19,6 +19,8 @@ while IFS= read -r path; do
   base=$(basename "$lower")
 
   case "$lower" in
+    assets/appicon.icon/assets/appicon.png)
+      ;;
     state.md)
       report_failure "maintainer-only state document must stay local: $path"
       ;;

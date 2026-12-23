@@ -10,7 +10,7 @@ public struct DuplicateCleanupMoveRecord: Codable, Sendable, Equatable {
     public let rootID: String
     public let role: ResourceRole
     public let sourcePath: String
-    public let sourceRelativePath: String?
+    public let sourceRelativePath: String
     public let destinationPath: String?
     public let byteSize: Int64
 }

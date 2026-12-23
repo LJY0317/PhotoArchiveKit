@@ -10,9 +10,9 @@ The project is intentionally small and session-based. It does not run a backgrou
 ## Core promises
 
 1. **Agent-private by design.** The local process may read media and compute metadata/hashes, but normal AI-agent workflows use `--agent-json`, which omits media bytes, previews, filenames, paths, exact byte sizes, capture timestamps, raw hashes, Live Photo identifiers, GPS, and other file-level private details.
-2. **Live Photos are logical units.** A validated still + paired video is treated as one asset for copy, move, rename, quarantine, archive, deletion, and provider projection. Sync may transfer the two resources sequentially, but it never treats the item as complete until both resources are verified; ambiguous one-sided deletion or conflict is not expanded automatically.
-3. **Media stays ordinary and recoverable.** Files remain normal HEIC/JPEG/MOV/MP4 files on the filesystem. SQLite stores relationships, provenance, collections, root roles, and operation state that folders alone cannot express.
-4. **Exact duplicate is not perceptual similarity.** Byte-identical redundancy can become an automatic candidate after local verification. Similar/best-shot candidates remain human-reviewed.
+2. **Live Photos are logical units.** A validated still + paired video is treated as one asset for copy, move, rename, quarantine, archive, deletion, and provider projection.
+3. **Media stays ordinary and recoverable.** Files remain normal photo and video files on the filesystem. SQLite stores relationships, provenance, collections, root roles, and operation state that folders alone cannot express.
+4. **Exact duplicate is not perceptual similarity.** Byte-identical redundancy can become an automatic candidate after local verification. Similar photos are only shown for comparison. For versions of one video the app can suggest which are fully contained in a better one; a person confirms every move.
 5. **Mutation is explicit and reversible.** Scan/plan paths are read-only by default. Cleanup uses Trash or an explicitly configured quarantine; permanent deletion is not implemented.
 
 ## Current status
@@ -25,7 +25,12 @@ Implemented today:
 - current-state exact duplicate grouping and cross-root archive coverage;
 - simple comparison-location purposes: default, long-term archive, or read-only; source/import provenance is tracked internally;
 - deterministic preferred-representation planning with Live Photo safety gates;
-- native SwiftUI duplicate-review GUI and Finder-oriented review workspace;
+- broad format support: HEIC, JPEG, PNG, TIFF, GIF, WebP, AVIF, JPEG XL, camera RAW (CR2/CR3/NEF/ARW/RAF/DNG and more), MOV, MP4, 3GP, AVI, MKV, WebM, MTS/M2TS, MPEG, WMV and other types macOS knows as images or movies;
+- a report of files left out of a scan, by extension, and of skipped Apple photo libraries;
+- similar photo and video finding with Apple's on-device Vision framework;
+- detection of files whose bytes changed although the modification date did not;
+- Google Takeout sidecar matching for numbered, edited, truncated and `supplemental-metadata` names;
+- native SwiftUI app and Finder-oriented review workspace;
 - reversible duplicate cleanup to macOS Trash or app-managed quarantine;
 - verified `restore-quarantine`;
 - deterministic camera-name organization and verified empty-directory cleanup;
@@ -34,17 +39,15 @@ Implemented today:
 - Mac-local incremental metadata/hash cache plus removable-root portable hash inventory;
 - portable catalog JSONL export/restore;
 - immutable archive plans and resumable verified archive copies;
-- an optional Google Drive sync connection/state adapter around user-installed `rclone bisync`, including stable local-root identity, recovery locations, strict rclone 1.75.0 log parsing, first-merge conflict checks, Live Photo logical-item journals/history checkpoints, partial-transfer retry, and isolated service-level regression fixtures; production bidirectional file apply is currently safety-disabled;
 - agent-safe JSON reports that exclude file-level private details;
 - structured foreground scan progress without a resident watcher.
 
 Not complete or intentionally deferred:
 
 - permanent deletion;
-- production qualification of the Live-Photo-safe bidirectional sync apply path and a real Google Drive backend;
 - automatic/background synchronization or filesystem watching;
-- general perceptual/best-shot automation;
-- broader cloud upload/projection beyond the opt-in Google Drive sync adapter;
+- automatic selection among similar photos;
+- cloud upload or synchronization;
 - always-on filesystem monitoring;
 - general gallery/search/OCR/face-recognition features.
 
@@ -54,31 +57,21 @@ PhotoArchiveKit separates local observation, human decisions, and mutation.
 
 1. Register or scan the roots that should participate: Mac library, Takeout/import folders, external archive roots, or read-only references.
 2. Use `scan`, `archive-coverage`, and `plan` to understand current state without modifying media.
-3. Review exact duplicates in the native app or generated local review workspace.
+3. Review exact duplicates and similar media in the native app or generated local review workspace.
 4. Apply only reviewed/automatic exact cleanup through a reversible destination.
 5. If an external HDD is manually organized in Finder, run `archive-index` afterward so the catalog reflects its current hierarchy.
 6. For programmatic archive copies, create an immutable `archive-plan`, preflight it with `archive-copy`, then use `--apply` only after the current root/byte checks pass.
 
 An unavailable drive is never interpreted as evidence that its media was deleted.
 
-### Google Drive sync safety boundary
-
-The native app can store a connection between one writable registered folder and a configured Google Drive folder. The connection is separate from the folder's `default / long-term archive / read-only` purpose, and read-only folders cannot be bidirectional sync targets.
-
-The adapter keeps connection, policy, Live Photo completion state, and recovery checkpoints while `rclone bisync` owns general file-level change history. The qualified synthetic path uses rclone **v1.75.0**. A first merge accepts files that exist on only one side but stops if the same relative path has different content; it never chooses a first-sync winner merely because its timestamp is newer. Once initial apply has started, an interruption is persisted as **recovery required** and is never retried as a fresh resync automatically.
-
-For initialized synthetic connections, PhotoArchiveKit now groups a changed Live Photo by embedded still/video identifiers, records it as one journal item, checks the planned source again before and after apply, and verifies both destination resources by metadata and full content hash before completion. One-sided resource deletion, both-side logical-item changes, delete-vs-modify, malformed journals, post-preflight new paths, and planned-source replacement fail closed as confirmation/recovery states. If a transfer stops after only one component, the complete source pair is preserved, pre-apply bisync history is restored, and a later run can resume without pretending the partial item was complete.
-
-The shipping app still **disables actual bidirectional file apply**. PhotoArchiveKit cannot lock Finder/other-device writers or perform a conditional destination write while `bisync` is applying, so a destination changed during the write window can still escape the app's precondition model; first-sync resync also lacks the previously trusted listing used by initialized-run post-apply comparison. **Sync now** remains disabled rather than growing a second general-purpose sync engine around that gap. Synthetic test mode can execute the service path for qualification; it is not a production bypass.
-
 ## Build
 
 Requirements:
 
-- macOS 14 or later to run PhotoArchiveKit
-- Xcode 26.1 or later to build the full package, including the native review app
+- macOS 27 or later
+- Xcode 27 or later to build
 - no required third-party executable
-- optional: a separately installed `rclone` with the required current `bisync` safety flags for Google Drive synchronization
+- optional: `ffmpeg`/`ffprobe`, only to read dates and frames from containers macOS cannot open (such as MKV)
 
 ```bash
 swift build
@@ -89,7 +82,7 @@ swift run photoarchive-selftest
 Launch the native review app:
 
 ```bash
-"$HOME/LJY Projects/PhotoArchiveKit/scripts/run-app.sh"
+scripts/run-app.sh
 ```
 
 ## Basic scanning
@@ -137,7 +130,7 @@ swift run photoarchive doctor --agent-json
 
 Ordinary foreground scans (including GUI scans) best-effort record only bounded aggregate evidence in the existing catalog: counts, metadata/hash reuse, coarse phase durations, and recognized warning codes. No media paths, names, hashes, identifiers, timestamps of capture, or warning text enter this evidence. On new successful scans it retains at most 64 observations from the last 90 days, each at most 16 KiB of payload, without deleting scan history or recovery data. No daemon, telemetry, or AI service is involved.
 
-`doctor --agent-json [--catalog PATH]` reads existing evidence without creating/migrating the catalog or scanning media. It reports tool availability, the production Drive apply gate, recorded session status, the latest successful observation, and the previous observation for matching roots, roles, scan options and OS/cache version. Deltas are descriptive, not proof of unchanged media or a regression; fresh and cached scans are not compared. Repeated actionable warnings and unfinished recorded sessions become deduplicated investigation candidates, not automatic fixes or cleanup decisions. A recorded running session is not proof of a live process. Missing, expired, or unreadable evidence is reported explicitly. These diagnostics never substitute for fresh mutation preconditions.
+`doctor --agent-json [--catalog PATH]` reads existing evidence without creating/migrating the catalog or scanning media. It reports tool availability, recorded session status, the latest successful observation, and the previous observation for matching roots, roles, scan options and OS/cache version. Deltas are descriptive, not proof of unchanged media or a regression; fresh and cached scans are not compared. Repeated actionable warnings and unfinished recorded sessions become deduplicated investigation candidates, not automatic fixes or cleanup decisions. A recorded running session is not proof of a live process. Missing, expired, or unreadable evidence is reported explicitly. These diagnostics never substitute for fresh mutation preconditions.
 
 ## Root registry and purposes
 
@@ -164,7 +157,7 @@ swift run photoarchive plan \
   --takeout "~/Pictures/Takeout"
 ```
 
-The native duplicate-review app shows physical copies or Live Photo occurrences as aligned comparison columns. User-facing metadata stays compact; deeper local metadata can be expanded as advanced information. Selection is reversible and is not itself mutation authority. A single bulk action can select every recommended cleanup copy across the current comparison, and the same control clears those selections. The comparison-folder popover uses standard multi-select checkboxes, allows an empty selection, and shows the simple folder purpose as secondary information. **Folder Details** handles purpose changes and unregistering; purpose choices expose short hover help, and registered folders can be reordered by dragging their folder-information area with the order preserved across launches. Adding an already registered folder is a no-op, does not rescan it, and returns visible feedback. Empty comparison and empty search states use separate consumer-facing messages. Newly selected, unscanned folders surface a prominent **Scan Selected Folders** action, while the ordinary refresh button only reloads recent review results without rereading media.
+In the app, **똑같은 파일** shows byte-identical groups. One action selects every suggested copy; nothing moves until the summary is confirmed, and at least one item of each group always stays. **폴더** adds, excludes, removes and sets the purpose of folders. **보관 상태** lists possibly damaged files and files left out of the scan.
 
 Launch or refresh the GUI with `scripts/run-app.sh`. It rebuilds the single local `.build/PhotoArchiveKit.app`, closes an older running review process, and opens the newly built app instead of keeping versioned app copies.
 
@@ -202,6 +195,19 @@ swift run photoarchive restore-quarantine --agent-json "/path/to/session/manifes
 
 Cleanup may remove only the source parent chain made empty by that same operation, stopping before the registered root and preserving package/symlink/unknown-content boundaries.
 
+## Similar photos and videos
+
+```bash
+swift run photoarchive similar "~/Pictures"
+swift run photoarchive similar --agent-json --summary
+```
+
+Results come in three kinds. `same_content` is one picture or video saved at another size, quality or format. `same_footage` is one video in versions of different length or editing. `same_moment` is a burst, retake or edited version: similar according to Vision and captured within minutes. `--sensitivity strict|standard|broad` widens or narrows the last kind. Features are cached in the catalog, so later runs only read new files. The app's settings show the size of this cache and can clear it.
+
+Videos are compared along their whole length: small pictures taken every half second (less often in videos over 20 minutes) are lined up by how the scene changes, so a trimmed copy is placed on the video it came from. For each group the app marks the version to keep, judged in this order: no scene missing, sound, resolution, HDR, frame rate, and original date and camera details. Only versions that lose on none of these are suggested for removal; the others say what they alone have, such as a scene, a better picture or a caption. Not checked: whether the sound itself was replaced, and changes too small to show in a 12×12 picture, such as a tiny watermark.
+
+Similarity never becomes cleanup authority. The command is read-only. The app moves only items a person selected, keeps at least one per group, treats a Live Photo as one item, leaves archive and read-only folders alone, and re-verifies each file right before moving it. Heavily cropped pictures and videos, and videos played at another speed, are not matched.
+
 ## Organization
 
 PhotoArchiveKit can propose deterministic camera-name cleanup without touching custom filenames:
@@ -214,7 +220,7 @@ swift run photoarchive organize-plan --agent-json --local "~/Pictures"
 
 For clean singleton leaf folders, `--singleton-leaf-only` can narrow the scope. `cleanup-empty-dirs` is limited to source directories proven by a completed organization manifest and does not sweep unrelated empty folders.
 
-Completed organization-operation manifests under the app-owned `Application Support/PhotoArchiveKit/operations` directory are maintained only after an explicit organization apply; there is no background cleanup watcher. Terminal operation directories are bounded to 90 days, 64 directories, and 256 MiB. A directory with a pending manifest, malformed state, or any unexpected recovery evidence is preserved rather than guessed safe to delete. Custom quarantine, archive-destination metadata, and sync recovery state remain owned by their separate recovery contracts and are not part of this maintenance path.
+Completed organization-operation manifests under the app-owned `Application Support/PhotoArchiveKit/operations` directory are maintained only after an explicit organization apply; there is no background cleanup watcher. Terminal operation directories are bounded to 90 days, 64 directories, and 256 MiB. A directory with a pending manifest, malformed state, or any unexpected recovery evidence is preserved rather than guessed safe to delete. Custom quarantine, archive-destination metadata remain owned by their separate recovery contracts and are not part of this maintenance path.
 
 ## User-managed HDD archives
 
@@ -229,7 +235,7 @@ swift run photoarchive archive-index --agent-json "/Volumes/My HDD/My Photos"
 
 The default index updates the Mac-local SQLite catalog without moving/re-writing media. `archive-index --apply` additionally writes a hidden root-scoped `.photoarchive/inventory-v1.jsonl` containing relative structure and integrity/cache evidence. That inventory is **local-private** and not safe to send to an AI agent.
 
-`archive-index --fresh` bypasses local and portable caches and re-reads media bytes when a full integrity audit is desired.
+`archive-index --fresh` bypasses local and portable caches and re-reads media bytes when a full integrity audit is desired. If a file's bytes differ from the recorded hash while its modification date is unchanged, the file is reported as possibly damaged, the finding stays until the content returns, and the portable inventory is not rewritten over it. After checking such files, `--accept-changes` trusts their current content.
 
 Current cross-root coverage can be recomputed explicitly:
 
@@ -251,6 +257,8 @@ The authoritative working catalog stays on the Mac, normally at:
 ```
 
 It is private local state and may contain paths and raw local integrity values.
+
+Its size follows the files that exist. After a scan has read a folder completely, comparison results of missing files are removed at once, and records of files not seen for 90 days are removed unless they hold a content hash, which restoring a quarantined file relies on. Folders that are disconnected, only partly readable, or empty are left alone.
 
 Export a portable semantic snapshot:
 
@@ -320,7 +328,7 @@ These are observations from the tested fixture, not permanent guarantees about f
 
 ## Privacy and security boundary
 
-The default scan/review/archive core makes no network request. The optional sync adapter can inspect configured rclone remote names/types when the user opens its setup UI, but production file apply is currently disabled. PhotoArchiveKit does not bundle rclone or copy OAuth tokens into its own connection state.
+PhotoArchiveKit makes no network request. Similarity analysis runs on this Mac.
 
 Never publish or attach personal media, catalog databases, provider exports/sidecars, credentials, raw hashes, Live Photo identifiers, GPS, private paths, or unsanitized diagnostic output to an issue or support request. Prefer a synthetic reproduction.
 
@@ -341,10 +349,8 @@ If GitHub private vulnerability reporting is enabled, use **Security → Report 
 
 The required core does not bundle third-party executables. Optional adapters may use software the user installs and licenses separately:
 
-- `rclone` — optional sync-adapter qualification and replica/verification workflows; production Google Drive `bisync` apply is currently safety-disabled;
-- Czkawka / Krokiet — duplicate/similarity candidate generation;
 - ExifTool — broad metadata diagnostics;
-- `ffprobe` — optional video diagnostics;
+- `ffmpeg`/`ffprobe` — dates and frames of video containers macOS cannot open;
 - osxphotos — possible Apple Photos query/export interoperability when it is preferable to custom code.
 
 External tools never own PhotoArchiveKit's semantic truth, Live Photo logical-item completeness, keeper policy, or mutation authority.
@@ -359,26 +365,18 @@ python3 scripts/maintainer.py verify --check cli
 python3 scripts/maintainer.py verify --full --resume
 ```
 
-`status` reports Git changes, matching prior test receipts, remaining checks, and failed checks. By default selection uses changes relative to HEAD; use `--base REF` for committed changes. `verify` selects relevant existing checks and `--full` includes the required baseline (build, synthetic self-test, CLI privacy, public tree, diff and helper tests). During iteration, use `--check NAME` to run a specific check. `--resume` reuses only passed checks with identical public source contents, toolchain/environment and an unexpired per-check receipt; failed/skipped checks are not passes. The single local-only `.local/verification.json` holds bounded results (32 KiB, 90-day expiry), not raw test logs. Manual real-library/HDD/GUI verification remains separate.
+`status` reports Git changes, matching prior test receipts, remaining checks, and failed checks. By default selection uses changes relative to HEAD; use `--base REF` for committed changes. `verify` selects relevant existing checks and `--full` includes the required baseline (build, synthetic self-test, CLI privacy, public tree, diff and helper tests). During iteration, use `--check NAME` to run a specific check. `--resume` reuses only passed checks with identical public source contents, toolchain/environment and an unexpired per-check receipt; failed/skipped checks are not passes. The single local-only `.build/verification.json` holds bounded results (32 KiB, 90-day expiry), not raw test logs. Manual real-library/HDD/GUI verification remains separate.
 
-When `rclone` is installed, also run the isolated bisync regression suite:
-
-```bash
-bash scripts/test-bisync.sh
-bash scripts/test-bisync-service.sh
-bash scripts/test-sync-ui-fixture.sh
-```
-
-`test-bisync.sh` checks rclone's engine behavior directly. `test-bisync-service.sh` exercises PhotoArchiveKit's service adapter with real synthetic Live Photo metadata and an isolated alias remote. `test-sync-ui-fixture.sh` launches a separate synthetic UI fixture through LaunchServices and never opens the user's catalog or cloud account.
-
-For duplicate-review scrolling/layout or keyboard-focus changes also run:
+To try the app without personal media, generate a sample library and point the app at a separate catalog:
 
 ```bash
-bash scripts/test-review-scroll.sh
-bash scripts/test-review-keyboard-focus.sh
+swift run photoarchive-selftest --sample-library /tmp/photoarchive-sample
+PHOTOARCHIVE_CATALOG=/tmp/photoarchive-sample/catalog.sqlite3 swift run photoarchive-review
 ```
 
-Keep changes small, preserve existing user data and behavior unless intentionally changed, and prefer synthetic/public fixtures over personal media.
+GitHub does not host macOS 27 runners yet, so CI only runs the repository checks. Run the full verification locally before merging.
+
+Keep changes small, preserve existing user data, and prefer synthetic/public fixtures over personal media.
 
 Git history is the change log; this repository does not maintain a duplicate hand-written changelog or detailed roadmap document.
 

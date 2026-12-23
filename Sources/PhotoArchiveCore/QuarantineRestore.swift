@@ -236,8 +236,7 @@ public enum QuarantineRestoreExecutor {
             guard let records = grouped[itemID], !records.isEmpty else { continue }
 
             let hasLiveRole = records.contains { $0.role == .photo || $0.role == .pairedVideo }
-            let isModernManifestItem = records.allSatisfy { $0.sourceRelativePath != nil }
-            if hasLiveRole, isModernManifestItem {
+            if hasLiveRole {
                 let hasPhoto = records.contains { $0.role == .photo }
                 let hasVideo = records.contains { $0.role == .pairedVideo }
                 guard hasPhoto, hasVideo else {
@@ -259,7 +258,7 @@ public enum QuarantineRestoreExecutor {
                     throw QuarantineRestoreError.sourceRootUnavailable
                 }
                 let rootURL = rawRootURL.resolvingSymlinksInPath().standardizedFileURL
-                let relativePath = try resolvedRelativePath(record: record, currentRootURL: rootURL)
+                let relativePath = record.sourceRelativePath
                 let sourceURL = try safeSourceURL(rootURL: rootURL, relativePath: relativePath)
                 let quarantineURL = URL(fileURLWithPath: record.destinationPath)
                     .standardizedFileURL
@@ -316,25 +315,6 @@ public enum QuarantineRestoreExecutor {
         }
 
         return (manifestURL, manifest, items)
-    }
-
-    private static func resolvedRelativePath(
-        record: QuarantineMoveRecord,
-        currentRootURL: URL
-    ) throws -> String {
-        if let relative = record.sourceRelativePath, !relative.isEmpty {
-            return relative
-        }
-
-        // Schema v1 manifests created before sourceRelativePath was added can still be
-        // restored while the root remains at the path recorded at quarantine time.
-        let legacySource = URL(fileURLWithPath: record.sourcePath).standardizedFileURL
-        guard isDescendant(legacySource, of: currentRootURL) else {
-            throw QuarantineRestoreError.missingCatalogEvidence
-        }
-        let rootComponents = currentRootURL.pathComponents
-        let sourceComponents = legacySource.pathComponents
-        return sourceComponents.dropFirst(rootComponents.count).joined(separator: "/")
     }
 
     private static func safeSourceURL(rootURL: URL, relativePath: String) throws -> URL {

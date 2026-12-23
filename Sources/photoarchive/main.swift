@@ -23,6 +23,8 @@ struct PhotoArchiveCLI {
                 try await runScan(arguments, mode: .plan)
             case "duplicate-review":
                 try await runScan(arguments, mode: .duplicateReview)
+            case "similar":
+                try await runSimilar(arguments)
             case "review-decisions":
                 try runReviewDecisions(arguments)
             case "organize-plan":
@@ -200,6 +202,7 @@ struct PhotoArchiveCLI {
         var catalogURL = PhotoArchivePaths.defaultCatalogURL
         var apply = false
         var outputOptions = JSONOutputOptions()
+        var acceptChanges = false
         var reuseMetadataCache = true
         var reuseHashCache = true
         var showProgress = true
@@ -219,6 +222,8 @@ struct PhotoArchiveCLI {
             case "--fresh":
                 reuseMetadataCache = false
                 reuseHashCache = false
+            case "--accept-changes":
+                acceptChanges = true
             case "--no-progress":
                 showProgress = false
             case "--jobs":
@@ -258,6 +263,7 @@ struct PhotoArchiveCLI {
             rootURL: fileURL(paths[0]),
             catalogURL: catalogURL,
             writeSnapshot: apply,
+            acceptChanges: acceptChanges,
             reuseMetadataCache: reuseMetadataCache,
             reuseHashCache: reuseHashCache,
             maxConcurrentProbes: maxConcurrency,
@@ -267,6 +273,196 @@ struct PhotoArchiveCLI {
             json: { try printJSON(report) },
             agentJSON: { try printJSON(AgentSafeArchiveRootInventoryReport(report: report)) },
             text: { printArchiveRootInventoryReport(report) }
+        )
+    }
+
+    private struct SimilarOutput: Encodable {
+        struct Group: Encodable {
+            struct Member: Encodable {
+                let assetID: String
+                let isBestQuality: Bool
+                let isLivePhoto: Bool
+                let pixelWidth: Int
+                let pixelHeight: Int
+                let duration: Double?
+                let advice: VideoAdvice?
+                let files: [String]
+            }
+            let groupID: String
+            let kind: SimilarMediaKind
+            let mediaKind: MediaKind
+            let recommendedAssetID: String?
+            let members: [Member]
+        }
+        let schemaVersion = 1
+        let sessionID: String
+        let analyzedCount: Int
+        let reusedCount: Int
+        let unreadableCount: Int
+        let groups: [Group]
+        let filesModified = false
+
+        init(scan: ScanReport, similar: SimilarMediaReport) {
+            let rootPaths = Dictionary(uniqueKeysWithValues: scan.roots.map { ($0.rootID, $0.canonicalPath) })
+            sessionID = similar.sessionID
+            analyzedCount = similar.analyzedCount
+            reusedCount = similar.reusedCount
+            unreadableCount = similar.unreadableCount
+            groups = similar.groups.map { group in
+                Group(
+                    groupID: group.id,
+                    kind: group.kind,
+                    mediaKind: group.mediaKind,
+                    recommendedAssetID: group.recommendedAssetID,
+                    members: group.members.map { member in
+                        Group.Member(
+                            assetID: member.assetID,
+                            isBestQuality: member.isBestQuality,
+                            isLivePhoto: member.isLivePhoto,
+                            pixelWidth: member.pixelWidth,
+                            pixelHeight: member.pixelHeight,
+                            duration: member.duration,
+                            advice: member.advice,
+                            files: member.resources.map { (rootPaths[$0.rootID] ?? "") + "/" + $0.relativePath }
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    /// Read-only. Similarity never becomes cleanup authority on the command line.
+    private static func runSimilar(_ arguments: [String]) async throws {
+        var catalogURL = PhotoArchivePaths.defaultCatalogURL
+        var outputOptions = JSONOutputOptions()
+        var summaryOnly = false
+        var showProgress = true
+        var sensitivity = SimilaritySensitivity.standard
+        var paths: [String] = []
+
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--catalog":
+                catalogURL = fileURL(try value(after: argument, at: &index, in: arguments))
+            case "--json", "--agent-json":
+                outputOptions.consume(argument)
+            case "--summary":
+                summaryOnly = true
+            case "--no-progress":
+                showProgress = false
+            case "--sensitivity":
+                let raw = try value(after: argument, at: &index, in: arguments)
+                guard let value = SimilaritySensitivity(rawValue: raw.lowercased()) else {
+                    throw CLIError("--sensitivity must be one of: strict, standard, broad.")
+                }
+                sensitivity = value
+            case "--help", "-h":
+                printSimilarHelp()
+                return
+            default:
+                if argument.hasPrefix("-") {
+                    throw CLIError(detail: "Unknown similar option: \(argument)")
+                }
+                paths.append(argument)
+            }
+            index += 1
+        }
+        try outputOptions.validate()
+        if summaryOnly && outputOptions.mode != .agentJSON {
+            throw CLIError("--summary requires --agent-json.")
+        }
+
+        let progressRenderer = ScanProgressRenderer(enabled: showProgress)
+        defer { progressRenderer.finish() }
+        let progressHandler: ScanProgressHandler = { progressRenderer.render($0) }
+        let scanner = try ArchiveScanner(catalogURL: catalogURL)
+        let scan: ScanReport
+        if paths.isEmpty {
+            guard let latest = try scanner.latestReusableActiveRootsDuplicateReviewScanReport() else {
+                throw CLIError("No complete scan matches the active roots. Supply PATH arguments to scan them now.")
+            }
+            scan = latest
+        } else {
+            let registered = Dictionary(
+                try RootRegistry.list(catalogURL: catalogURL).map { ($0.canonicalPath, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            scan = try await scanner.scan(
+                roots: paths.map { path in
+                    let url = fileURL(path)
+                    let root = registered[url.path]
+                    return ScanRoot(
+                        url: url,
+                        kind: root?.kind ?? .inbox,
+                        provenance: root?.provenance ?? .unknown
+                    )
+                },
+                options: ScanOptions(progressHandler: progressHandler)
+            )
+        }
+        let similar = try await SimilarMediaFinder.find(
+            in: scan,
+            sensitivity: sensitivity,
+            catalogURL: catalogURL,
+            progressHandler: progressHandler
+        )
+        progressRenderer.finish()
+        try outputOptions.write(
+            json: { try printJSON(SimilarOutput(scan: scan, similar: similar)) },
+            agentJSON: { try printJSON(AgentSafeSimilarMediaReport(report: similar, includeGroups: !summaryOnly)) },
+            text: {
+                for group in SimilarOutput(scan: scan, similar: similar).groups {
+                    let kind = switch group.kind {
+                    case .sameContent: "Same content"
+                    case .sameFootage: "Same footage"
+                    case .sameMoment: "Same moment"
+                    }
+                    print("\(kind) (\(group.mediaKind.rawValue))")
+                    for member in group.members {
+                        let isBest = member.isBestQuality && group.kind != .sameMoment
+                        let notes = [
+                            "\(member.pixelWidth)x\(member.pixelHeight)",
+                            member.duration.map { String(format: "%.1fs", $0) },
+                            isBest ? "highest quality" : nil,
+                            member.advice?.rawValue.replacingOccurrences(of: "_", with: " ")
+                        ]
+                        print("  " + notes.compactMap(\.self).joined(separator: "  "))
+                        member.files.forEach { print("    \($0)") }
+                    }
+                }
+                print("Similar groups: \(similar.groups.count) from \(similar.analyzedCount) items")
+                if similar.unreadableCount > 0 { print("Could not be compared: \(similar.unreadableCount)") }
+                print("No files were modified.")
+            }
+        )
+    }
+
+    private static func printSimilarHelp() {
+        print(
+            """
+            Usage:
+              photoarchive similar [options] [PATH ...]
+
+            Finds photos and videos that look alike without being byte-identical. Without PATH it
+            uses the latest complete scan of the active roots; with PATH it scans them first.
+            "same_content" is one picture or video saved at another size, quality or format.
+            "same_footage" is one video in versions of different length or editing.
+            "same_moment" is a burst, retake or edited version taken close together.
+            For versions of one video, "redundant" ones are fully contained in the one marked
+            "keep"; any other entry says what removing it would lose.
+            Read-only: choose what to remove in the app, where every item can be compared.
+
+            Options:
+              --sensitivity LEVEL  strict, standard, or broad (default: standard)
+              --catalog PATH       SQLite catalog
+              --no-progress        Disable progress output on stderr
+              --json               Print local diagnostic JSON including file paths
+              --agent-json         Print opaque group and item IDs only
+              --summary            With --agent-json, print counts only
+              --help               Show this help
+            """
         )
     }
 
@@ -736,7 +932,6 @@ struct PhotoArchiveCLI {
         var reuseMetadataCache = true
         var reuseExactHashCache = true
         var forceFreshScan = false
-        var exactDuplicateEngine = ExactDuplicateEngine.automatic
         var eventGapHours = 6.0
         var maxConcurrency = min(max(ProcessInfo.processInfo.activeProcessorCount, 1), 8)
         var showProgress = true
@@ -770,12 +965,6 @@ struct PhotoArchiveCLI {
                 forceFreshScan = true
                 reuseMetadataCache = false
                 reuseExactHashCache = false
-            case "--exact-engine":
-                let raw = try value(after: argument, at: &index, in: arguments)
-                guard let engine = ExactDuplicateEngine(rawValue: raw.lowercased()) else {
-                    throw CLIError("--exact-engine must be one of: automatic, native, czkawka.")
-                }
-                exactDuplicateEngine = engine
             case "--event-gap-hours":
                 let raw = try value(after: argument, at: &index, in: arguments)
                 guard let value = Double(raw), value > 0 else {
@@ -1011,7 +1200,6 @@ struct PhotoArchiveCLI {
                 computeArchiveIntegrityPreconditions: mode == .archivePlan,
                 reuseMetadataCache: reuseMetadataCache,
                 reuseExactHashCache: reuseExactHashCache,
-                exactDuplicateEngine: exactDuplicateEngine,
                 eventGap: eventGapHours * 60 * 60,
                 maxConcurrentProbes: maxConcurrency,
                 progressHandler: progressHandler
@@ -1646,7 +1834,6 @@ struct PhotoArchiveCLI {
         let version: String
         let macOS: String
         let optionalTools: [String: Bool]
-        let productionDriveApplyAvailable: Bool
         let scanDiagnostics: ScanDiagnostics
     }
 
@@ -1670,13 +1857,12 @@ struct PhotoArchiveCLI {
             index += 1
         }
         try outputOptions.validate()
-        let tools = ["rclone", "czkawka_cli", "exiftool", "ffprobe"]
+        let tools = ["ffmpeg", "ffprobe", "exiftool"]
         let diagnostics = ScanDiagnostics.inspect(catalogURL: catalogURL)
         if outputOptions.mode != .text {
             try printJSON(DoctorReport(
                 version: version, macOS: ProcessInfo.processInfo.operatingSystemVersionString,
                 optionalTools: Dictionary(uniqueKeysWithValues: tools.map { ($0, executablePath($0) != nil) }),
-                productionDriveApplyAvailable: RcloneBisyncService.productionApplyAvailable,
                 scanDiagnostics: diagnostics
             ))
             return
@@ -1685,7 +1871,6 @@ struct PhotoArchiveCLI {
         print("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
         print("Catalog: \(catalogURL.path)")
         print("Scan diagnostics: \(diagnostics.catalogState); use --agent-json for aggregate evidence.")
-        print("Production Drive apply: \(RcloneBisyncService.productionApplyAvailable ? "available" : "disabled")")
         print("")
         print("Required core dependencies:")
         print("  Apple AVFoundation/ImageIO/CryptoKit: available")
@@ -1767,6 +1952,7 @@ struct PhotoArchiveCLI {
               photoarchive archive-coverage [options] ROOT...
               photoarchive plan [options] ROOT...
               photoarchive duplicate-review --output PATH [--candidate-root ROOT_ID_OR_PATH] [--preference-only] [--refresh] [options] [ROOT...]
+              photoarchive similar [options] [PATH ...]
               photoarchive review-decisions [--json|--agent-json]
               photoarchive organize-plan [options] ROOT...
               photoarchive archive-plan --to PATH --output PLAN [options] ROOT...
@@ -1792,7 +1978,7 @@ struct PhotoArchiveCLI {
             custom app-managed quarantine for that invocation. It never permanently deletes media.
 
             Run 'photoarchive scan --help', 'photoarchive archive-coverage --help', 'photoarchive plan --help',
-            'photoarchive duplicate-review --help',
+            'photoarchive duplicate-review --help', 'photoarchive similar --help',
             'photoarchive review-decisions --help',
             'photoarchive organize-plan --help', 'photoarchive archive-plan --help',
             'photoarchive archive-copy --help',
@@ -1858,6 +2044,7 @@ struct PhotoArchiveCLI {
               --catalog PATH   Local authoritative SQLite catalog
               --jobs NUMBER    Concurrent metadata probes, 1-64
               --fresh          Ignore metadata/hash caches and re-read every media resource
+              --accept-changes Trust files whose bytes changed without a new modification date
               --no-progress    Disable scan progress output on stderr
               --apply          Write PATH/.photoarchive/inventory-v1.jsonl after indexing
               --json           Print local diagnostic JSON including the inventory path
@@ -2071,8 +2258,8 @@ struct PhotoArchiveCLI {
             operationNotes = """
             duplicate-review normally reuses the latest complete catalog snapshot whose roots
             still match the active root registry and whose session records that exact duplicate
-            comparison was performed. Scans created with --no-exact-duplicates and legacy sessions
-            without that capability record are not treated as zero-duplicate reviews; use --refresh
+            comparison was performed. Scans created with --no-exact-duplicates are
+            not treated as zero-duplicate reviews; use --refresh
             to create current exact evidence. Before presenting an old decision, it cheaply
             checks current size, modification time, filesystem identity, and stable root marker
             identity where available. Changed groups are marked STALE; unavailable roots are OFFLINE.
@@ -2115,18 +2302,12 @@ struct PhotoArchiveCLI {
                                          omit item arrays and report counts only
               --no-exact-duplicates      Skip exact duplicate comparisons
               --fresh                    Ignore metadata/exact-hash caches for a complete rescan
-              --exact-engine ENGINE      automatic, native, or czkawka (default: automatic)
               --event-gap-hours NUMBER   Start a new event after this gap (default: 6)
               --jobs NUMBER              Concurrent metadata probes, 1-64
               --no-progress              Disable scan progress output on stderr
             \(mutationOptions)  --help                     Show this help
 
             \(operationNotes)
-
-            automatic exact mode currently uses the native SHA-256 path. The explicit
-            czkawka engine uses Czkawka cache/prehash candidate discovery and then native
-            SHA-256 verification; it is intended for cross-checking until benchmarking
-            shows that a future integration avoids duplicate work.
 
             --json is for local human diagnostics and includes paths. AI agents should
             use --agent-json, which omits catalog/root/file paths, filenames, byte sizes,
@@ -2214,6 +2395,7 @@ private final class ScanProgressRenderer: @unchecked Sendable {
         case .hashingIntegrity: label = "Verifying archive hashes"
         case .cataloging: label = "Updating catalog"
         case .finalizing: label = "Finalizing"
+        case .similarity: label = "Comparing appearance"
         }
 
         guard let total = progress.totalUnitCount else {

@@ -8,6 +8,7 @@ public struct ArchiveRootInventoryReport: Codable, Sendable, Equatable {
     public let folderCount: Int
     public let exactHashResourceCount: Int
     public let reusedExactHashCount: Int
+    public let integrityFindingCount: Int
     public let snapshotWritten: Bool
     public let mediaFilesModified: Bool
     public let inventoryPath: String
@@ -20,6 +21,7 @@ public struct ArchiveRootInventoryReport: Codable, Sendable, Equatable {
         folderCount: Int,
         exactHashResourceCount: Int,
         reusedExactHashCount: Int,
+        integrityFindingCount: Int = 0,
         snapshotWritten: Bool,
         mediaFilesModified: Bool = false,
         inventoryPath: String
@@ -31,6 +33,7 @@ public struct ArchiveRootInventoryReport: Codable, Sendable, Equatable {
         self.folderCount = folderCount
         self.exactHashResourceCount = exactHashResourceCount
         self.reusedExactHashCount = reusedExactHashCount
+        self.integrityFindingCount = integrityFindingCount
         self.snapshotWritten = snapshotWritten
         self.mediaFilesModified = mediaFilesModified
         self.inventoryPath = inventoryPath
@@ -46,6 +49,7 @@ public struct AgentSafeArchiveRootInventoryReport: Codable, Sendable, Equatable 
     public let folderCount: Int
     public let exactHashResourceCount: Int
     public let reusedExactHashCount: Int
+    public let integrityFindingCount: Int
     public let snapshotWritten: Bool
     public let mediaFilesModified: Bool
 
@@ -58,6 +62,7 @@ public struct AgentSafeArchiveRootInventoryReport: Codable, Sendable, Equatable 
         folderCount = report.folderCount
         exactHashResourceCount = report.exactHashResourceCount
         reusedExactHashCount = report.reusedExactHashCount
+        integrityFindingCount = report.integrityFindingCount
         snapshotWritten = report.snapshotWritten
         mediaFilesModified = report.mediaFilesModified
     }
@@ -69,6 +74,7 @@ public enum ArchiveRootInventoryError: LocalizedError {
     case rootChanged(String)
     case missingExactHash(String)
     case invalidInventory(String)
+    case unresolvedIntegrityFindings(Int)
 
     public var errorDescription: String? {
         switch self {
@@ -80,6 +86,8 @@ public enum ArchiveRootInventoryError: LocalizedError {
             return "Archive root marker changed while the inventory was being prepared: \(path)"
         case let .missingExactHash(resourceID):
             return "Archive inventory is missing an exact hash for media resource \(resourceID)."
+        case let .unresolvedIntegrityFindings(count):
+            return "\(count) file(s) changed without a new modification date. The inventory was not rewritten; restore them, or run again with --accept-changes."
         case let .invalidInventory(message):
             return "Invalid archive root inventory: \(message)"
         }
@@ -91,6 +99,7 @@ public enum ArchiveRootIndexer {
         rootURL rawRootURL: URL,
         catalogURL: URL = PhotoArchivePaths.defaultCatalogURL,
         writeSnapshot: Bool = false,
+        acceptChanges: Bool = false,
         reuseMetadataCache: Bool = true,
         reuseHashCache: Bool = true,
         maxConcurrentProbes: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 1), 8),
@@ -109,11 +118,15 @@ public enum ArchiveRootIndexer {
                 computeArchiveIntegrityPreconditions: true,
                 reuseMetadataCache: reuseMetadataCache,
                 reuseExactHashCache: reuseHashCache,
-                exactDuplicateEngine: .automatic,
                 maxConcurrentProbes: max(1, maxConcurrentProbes),
                 progressHandler: progressHandler
             )
         )
+        if acceptChanges, let rootID = scanReport.roots.first?.rootID {
+            for finding in try scanner.integrityFindings() where finding.rootID == rootID {
+                try scanner.acceptIntegrityFinding(finding)
+            }
+        }
         return try ArchiveRootInventoryStore.makeReport(
             scanReport: scanReport,
             rootURL: rootURL,
@@ -205,6 +218,10 @@ enum ArchiveRootInventoryStore {
         }
 
         let outputURL = inventoryURL(rootURL: rootURL)
+        let findingCount = try catalog.integrityFindings(rootID: root.rootID).count
+        if writeSnapshot, findingCount > 0 {
+            throw ArchiveRootInventoryError.unresolvedIntegrityFindings(findingCount)
+        }
         if writeSnapshot {
             try write(
                 rows: rows,
@@ -222,6 +239,7 @@ enum ArchiveRootInventoryStore {
             folderCount: folders.count,
             exactHashResourceCount: mediaRows.filter { $0.exactHash != nil }.count,
             reusedExactHashCount: scanReport.summary.reusedExactHashCount,
+            integrityFindingCount: findingCount,
             snapshotWritten: writeSnapshot,
             inventoryPath: outputURL.path
         )

@@ -39,17 +39,16 @@ public enum LivePhotoTimedMetadataValidator {
             guard reader.canAdd(output) else {
                 return .unreadable
             }
-            reader.add(output)
-
-            // The deployment target remains macOS 14. The metadata adaptor is the
-            // compatible timed-metadata reader there; newer SDKs deprecate it in
-            // favor of AVAssetReader.outputMetadataProvider(for:).
-            let adaptor = AVAssetReaderOutputMetadataAdaptor(assetReaderTrackOutput: output)
-            guard reader.startReading() else {
+            let provider = reader.outputMetadataProvider(for: output)
+            var groups: [AVTimedMetadataGroup] = []
+            do {
+                try reader.start()
+                while let group = try await provider.next() { groups.append(group) }
+            } catch {
                 return .unreadable
             }
 
-            while let group = adaptor.nextTimedMetadataGroup() {
+            for group in groups {
                 for item in group.items where isStillImageTime(item) {
                     markerCount += 1
 
@@ -63,10 +62,6 @@ public enum LivePhotoTimedMetadataValidator {
                         continue
                     }
                 }
-            }
-
-            if reader.status == .failed || reader.status == .cancelled {
-                return .unreadable
             }
         }
 

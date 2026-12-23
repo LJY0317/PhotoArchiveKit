@@ -30,15 +30,9 @@ enum SidecarAssociationDetector {
             guard resource.mediaKind == .sidecar,
                   resource.fileExtension == "json",
                   resource.root.provenance == .googleTakeout,
-                  let entry = takeoutIndex.entriesBySidecarPath[
-                    TakeoutSidecarIndex.normalizedPath(resource.url)
-                  ]
+                  let mediaPath = takeoutIndex.mediaPathBySidecarPath[normalizedPath(resource.url)],
+                  let targetIndex = mediaIndexByNormalizedPath[mediaPath]
             else {
-                continue
-            }
-
-            let mediaURL = resource.url.deletingLastPathComponent().appendingPathComponent(entry.title)
-            guard let targetIndex = mediaIndexByNormalizedPath[normalizedPath(mediaURL)] else {
                 continue
             }
             candidates.append(SidecarAssociationCandidate(
@@ -70,6 +64,15 @@ enum SidecarAssociationDetector {
             guard resource.mediaKind == .sidecar,
                   resource.fileExtension == "xmp" || resource.fileExtension == "aae"
             else {
+                continue
+            }
+            // "IMG_1.HEIC.xmp" names its file outright; "IMG_1.xmp" only shares the stem.
+            if let namedIndex = mediaIndexByNormalizedPath[normalizedPath(resource.url.deletingPathExtension())] {
+                candidates.append(SidecarAssociationCandidate(
+                    sidecarIndex: index,
+                    targetIndex: namedIndex,
+                    kind: resource.fileExtension == "xmp" ? .xmp : .appleAAE
+                ))
                 continue
             }
             let path = resource.relativePath as NSString

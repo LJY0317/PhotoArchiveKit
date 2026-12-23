@@ -14,9 +14,6 @@ class MaintainerTests(unittest.TestCase):
 
     def test_specific_checks_use_existing_scripts(self):
         self.assertEqual(selected_checks(["Sources/PhotoArchiveCore/Hashing.swift"]), list(BASELINE))
-        self.assertIn("review-scroll", selected_checks(["Sources/photoarchive-review/ReviewWindowLayout.swift"]))
-        self.assertNotIn("review-scroll", selected_checks(["Sources/PhotoArchiveCore/Hashing.swift"]))
-        self.assertIn("bisync-service", selected_checks(["Sources/PhotoArchiveCore/FolderSync.swift"]))
         self.assertIn("retention", selected_checks(["Sources/PhotoArchiveCore/OperationArtifactRetention.swift"]))
 
     def test_receipt_requires_same_source_environment_and_age(self):
@@ -24,7 +21,7 @@ class MaintainerTests(unittest.TestCase):
                    "updatedAt": 100, "results": {
                        "build": {"status": "passed", "verifiedAt": 100},
                        "selftest": {"status": "failed", "verifiedAt": 100},
-                       "bisync-service": {"status": "skipped", "verifiedAt": 100},
+                       "retention": {"status": "skipped", "verifiedAt": 100},
                        "cli": {"status": "passed", "verifiedAt": 0}}}
         self.assertEqual(set(reusable_checks(receipt, "a", "b", 101)), {"build", "cli"})
         receipt["updatedAt"] = MAX_AGE + 50

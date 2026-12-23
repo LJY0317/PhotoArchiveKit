@@ -16,12 +16,13 @@ swift build -c "$CONFIGURATION" --product "$EXECUTABLE_NAME" >&2
 BIN_DIR=$(swift build -c "$CONFIGURATION" --show-bin-path)
 SOURCE_EXECUTABLE="$BIN_DIR/$EXECUTABLE_NAME"
 
-# The old development bundle name is no longer a separate product.
-rm -rf "$PROJECT_DIR/.build/PhotoArchiveKit Review.app"
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR"
+mkdir -p "$MACOS_DIR" "$CONTENTS_DIR/Resources"
 cp "$SOURCE_EXECUTABLE" "$MACOS_DIR/$EXECUTABLE_NAME"
 chmod 755 "$MACOS_DIR/$EXECUTABLE_NAME"
+xcrun actool "$PROJECT_DIR/Assets/AppIcon.icon" --compile "$CONTENTS_DIR/Resources" --app-icon AppIcon \
+    --platform macosx --minimum-deployment-target 27.0 --target-device mac \
+    --output-partial-info-plist "$PROJECT_DIR/.build/icon-info.plist" --errors --warnings >&2
 
 cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,6 +35,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <string>PhotoArchiveKit</string>
     <key>CFBundleExecutable</key>
     <string>photoarchive-review</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>io.photoarchivekit.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -49,7 +54,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.photography</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>27.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

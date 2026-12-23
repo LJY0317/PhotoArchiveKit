@@ -55,15 +55,6 @@ public enum RootUsageRole: String, Codable, CaseIterable, Sendable {
         case .reference: return .reference
         }
     }
-
-    static func legacyDefault(kind: SourceRootKind) -> RootUsageRole {
-        switch kind {
-        case .inbox: return .primaryLibrary
-        case .archive: return .archive
-        case .importSource: return .importSource
-        case .reference: return .reference
-        }
-    }
 }
 
 public enum RootUserPurpose: String, Codable, CaseIterable, Sendable {
@@ -113,12 +104,6 @@ public struct ScanRoot: Sendable {
     }
 }
 
-public enum ExactDuplicateEngine: String, Codable, CaseIterable, Sendable {
-    case automatic
-    case native
-    case czkawka
-}
-
 public enum ScanProgressStage: String, Codable, Sendable {
     case enumerating
     case metadata
@@ -126,6 +111,7 @@ public enum ScanProgressStage: String, Codable, Sendable {
     case hashingIntegrity = "hashing_integrity"
     case cataloging
     case finalizing
+    case similarity
 }
 
 public struct ScanProgress: Sendable, Equatable {
@@ -151,7 +137,6 @@ public struct ScanOptions: Sendable {
     public var computeArchiveIntegrityPreconditions: Bool
     public var reuseMetadataCache: Bool
     public var reuseExactHashCache: Bool
-    public var exactDuplicateEngine: ExactDuplicateEngine
     public var eventGap: TimeInterval
     public var maxConcurrentProbes: Int
     public var progressHandler: ScanProgressHandler?
@@ -161,7 +146,6 @@ public struct ScanOptions: Sendable {
         computeArchiveIntegrityPreconditions: Bool = false,
         reuseMetadataCache: Bool = true,
         reuseExactHashCache: Bool = true,
-        exactDuplicateEngine: ExactDuplicateEngine = .automatic,
         eventGap: TimeInterval = 6 * 60 * 60,
         maxConcurrentProbes: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 1), 8),
         progressHandler: ScanProgressHandler? = nil
@@ -170,7 +154,6 @@ public struct ScanOptions: Sendable {
         self.computeArchiveIntegrityPreconditions = computeArchiveIntegrityPreconditions
         self.reuseMetadataCache = reuseMetadataCache
         self.reuseExactHashCache = reuseExactHashCache
-        self.exactDuplicateEngine = exactDuplicateEngine
         self.eventGap = eventGap
         self.maxConcurrentProbes = max(1, maxConcurrentProbes)
         self.progressHandler = progressHandler
@@ -436,6 +419,10 @@ public struct RootScanReport: Codable, Sendable, Equatable {
     public let unrecognizedSidecars: Int
     public let metadataProbeFailures: Int
     public let sourceFolderSemanticsCaptured: Bool
+    /// Files left out of the scan because their type is not photo or video, by extension.
+    public let excludedFileCounts: [String: Int]
+
+    public var excludedFileCount: Int { excludedFileCounts.values.reduce(0, +) }
 
     public init(
         rootID: String,
@@ -455,7 +442,8 @@ public struct RootScanReport: Codable, Sendable, Equatable {
         recognizedSidecars: Int = 0,
         unrecognizedSidecars: Int = 0,
         metadataProbeFailures: Int,
-        sourceFolderSemanticsCaptured: Bool = false
+        sourceFolderSemanticsCaptured: Bool = false,
+        excludedFileCounts: [String: Int] = [:]
     ) {
         self.rootID = rootID
         self.label = label
@@ -475,6 +463,7 @@ public struct RootScanReport: Codable, Sendable, Equatable {
         self.unrecognizedSidecars = unrecognizedSidecars
         self.metadataProbeFailures = metadataProbeFailures
         self.sourceFolderSemanticsCaptured = sourceFolderSemanticsCaptured
+        self.excludedFileCounts = excludedFileCounts
     }
 }
 
@@ -556,6 +545,8 @@ public struct AgentSafeRootReport: Codable, Sendable, Equatable {
     public let unrecognizedSidecars: Int
     public let metadataProbeFailures: Int
     public let sourceFolderSemanticsCaptured: Bool
+    /// Count only: an unusual extension can itself be part of a private file name.
+    public let excludedFileCount: Int
 }
 
 public struct AgentSafeLivePhotoOccurrenceReport: Codable, Sendable, Equatable {
@@ -635,7 +626,8 @@ public struct AgentSafeScanReport: Codable, Sendable, Equatable {
                 recognizedSidecars: root.recognizedSidecars,
                 unrecognizedSidecars: root.unrecognizedSidecars,
                 metadataProbeFailures: root.metadataProbeFailures,
-                sourceFolderSemanticsCaptured: root.sourceFolderSemanticsCaptured
+                sourceFolderSemanticsCaptured: root.sourceFolderSemanticsCaptured,
+                excludedFileCount: root.excludedFileCount
             )
         }
         livePhotos = report.livePhotos.map { asset in

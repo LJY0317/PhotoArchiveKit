@@ -91,7 +91,6 @@ missing_catalog="$fixture/missing-catalog.sqlite"
 require_no_private_path "$fixture/doctor.json"
 require_field scanDiagnostics.catalogState missing < "$fixture/doctor.json"
 test ! -e "$missing_catalog"
-require_field productionDriveApplyAvailable false < "$fixture/doctor.json"
 require_failure doctor --agent-json --invalid="$root"
 require_no_private_path "$fixture/stdout" "$fixture/stderr"
 
@@ -177,5 +176,10 @@ require_no_private_path "$fixture/doctor.json"
 sqlite3 "$diag_catalog" 'DROP TABLE scan_observations'
 "$cli" doctor --agent-json --catalog "$diag_catalog" | require_field scanDiagnostics.catalogState not_observed
 test "$(sqlite3 "$diag_catalog" "SELECT count(*) FROM sqlite_master WHERE name='scan_observations'")" = 0
+
+"$cli" similar --agent-json --no-progress --catalog "$fixture/similar.sqlite" "$root" > "$fixture/similar.json"
+require_field filesModified false < "$fixture/similar.json"
+require_no_private_path "$fixture/similar.json"
+require_failure similar --summary --catalog "$fixture/similar.sqlite" "$root"
 
 printf 'CLI privacy, root, aggregate diagnostics and retention checks passed.\n'

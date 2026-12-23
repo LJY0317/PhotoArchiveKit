@@ -12,7 +12,6 @@ public struct ScanObservation: Codable, Sendable, Equatable {
     public let hashCacheEnabled: Bool
     public let exactDuplicatesComputed: Bool
     public let archiveIntegrityComputed: Bool
-    public let exactEngine: ExactDuplicateEngine
 
     init(report: ScanReport, options: ScanOptions, duration: Int, phases: [String: Int]) {
         summary = report.summary
@@ -25,7 +24,6 @@ public struct ScanObservation: Codable, Sendable, Equatable {
         hashCacheEnabled = options.reuseExactHashCache
         exactDuplicatesComputed = options.computeExactDuplicates
         archiveIntegrityComputed = options.computeArchiveIntegrityPreconditions
-        exactEngine = options.exactDuplicateEngine
     }
 
     private static let warningCodes = Set([
@@ -34,7 +32,8 @@ public struct ScanObservation: Codable, Sendable, Equatable {
             "live_photo_occurrence_still_only", "live_photo_occurrence_video_only",
             "live_photo_occurrence_multiple_stills", "live_photo_occurrence_multiple_videos",
             "live_photo_occurrence_multiple_variants", "live_photo_occurrence_still_image_time_missing",
-            "live_photo_occurrence_still_image_time_invalid", "live_photo_occurrence_still_image_time_unreadable"
+            "live_photo_occurrence_still_image_time_invalid", "live_photo_occurrence_still_image_time_unreadable",
+            IntegrityFinding.warningCode, "photo_library_skipped"
         ])
 
     public static func countWarnings(_ warnings: [ScanWarning]) -> [String: Int] {
@@ -63,10 +62,10 @@ public struct ScanObservation: Codable, Sendable, Equatable {
         let parts = roots.map {
             [$0.id, $0.kind.rawValue, $0.usageRole.rawValue, $0.provenance.rawValue].joined(separator: ":")
         }.sorted() + [
-            "observation-v1", ProcessInfo.processInfo.operatingSystemVersionString,
+            "observation-v2", ProcessInfo.processInfo.operatingSystemVersionString,
             String(MetadataProbe.cacheVersion), String(options.computeExactDuplicates),
             String(options.computeArchiveIntegrityPreconditions), String(options.reuseMetadataCache),
-            String(options.reuseExactHashCache), options.exactDuplicateEngine.rawValue,
+            String(options.reuseExactHashCache),
             String(options.eventGap), String(options.maxConcurrentProbes)
         ]
         return Data(SHA256.hash(data: Data(parts.joined(separator: "|").utf8)))
@@ -122,7 +121,7 @@ public struct ScanDiagnostics: Codable, Sendable, Equatable {
         self.latestRecordedSessionStatus = latestRecordedSessionStatus
         // Actionable failures only. A missing counterpart or filename collision is not
         // a software defect, and timing/cache changes alone do not prove a regression.
-        let actionable = ["enumeration_error", "resource_values_error", "archive_inventory_cache_invalid",
+        let actionable = [IntegrityFinding.warningCode, "enumeration_error", "resource_values_error", "archive_inventory_cache_invalid",
                           "exact_hash_error", "metadata_probe_failed",
                           "live_photo_occurrence_still_image_time_unreadable", "other"]
         var candidates: [ScanImprovementCandidate] = []

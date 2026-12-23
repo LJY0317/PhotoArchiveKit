@@ -1,56 +1,56 @@
 import Foundation
+import UniformTypeIdentifiers
 
-struct SupportedFileType: Sendable {
+struct SupportedFileType: Sendable, Equatable {
     let mediaKind: MediaKind
-    let isPotentialLivePhotoStill: Bool
-    let isPotentialLivePhotoVideo: Bool
 }
 
+/// Decides what counts as media from the type system macOS already maintains, so
+/// new camera RAW and image formats are recognized without editing a list here.
+/// The small tables only cover what the system does not declare or declares in a
+/// way that is wrong for a photo library.
 enum SupportedFileTypes {
-    private static let imageExtensions: Set<String> = [
-        "heic", "heif", "jpg", "jpeg", "png", "tif", "tiff", "dng"
+    private static let sidecarExtensions: Set<String> = ["json", "xmp", "aae"]
+
+    /// Containers macOS does not declare as movies on every supported release.
+    private static let additionalVideoExtensions: Set<String> = [
+        "3g2", "3gp", "avi", "divx", "flv", "insv", "lrv", "m2t", "m2ts", "mkv", "mod",
+        "mpeg", "mpg", "mts", "mxf", "ogv", "tod", "vob", "webm", "wmv"
     ]
 
-    private static let livePhotoStillExtensions: Set<String> = [
-        "heic", "heif", "jpg", "jpeg"
+    private static let additionalImageExtensions: Set<String> = [
+        "3fr", "arw", "avif", "cr2", "cr3", "crw", "dcr", "dng", "erf", "gpr", "heics", "hif", "iiq",
+        "insp", "jfif", "jxl", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2",
+        "rwl", "sr2", "srf", "srw", "webp", "x3f"
     ]
 
-    private static let videoExtensions: Set<String> = [
-        "mov", "mp4", "m4v"
+    /// Artwork, documents and source code that a type lookup would call media.
+    private static let nonPhotographicExtensions: Set<String> = [
+        "ai", "eps", "icns", "ico", "pdf", "svg", "svgz", "ts"
     ]
 
-    private static let sidecarExtensions: Set<String> = [
-        "json", "xmp", "aae"
+    private static let photoLibraryExtensions: Set<String> = [
+        "aplibrary", "migratedaplibrary", "migratedphotolibrary", "photolibrary", "photoslibrary"
     ]
 
     static func classify(url: URL) -> SupportedFileType? {
-        let ext = url.pathExtension.lowercased()
+        classify(fileExtension: url.pathExtension)
+    }
 
-        if imageExtensions.contains(ext) {
-            return SupportedFileType(
-                mediaKind: .image,
-                isPotentialLivePhotoStill: livePhotoStillExtensions.contains(ext),
-                isPotentialLivePhotoVideo: false
-            )
-        }
-
-        if videoExtensions.contains(ext) {
-            return SupportedFileType(
-                mediaKind: .video,
-                isPotentialLivePhotoStill: false,
-                isPotentialLivePhotoVideo: true
-            )
-        }
-
-        if sidecarExtensions.contains(ext) {
-            return SupportedFileType(
-                mediaKind: .sidecar,
-                isPotentialLivePhotoStill: false,
-                isPotentialLivePhotoVideo: false
-            )
-        }
-
+    static func classify(fileExtension: String) -> SupportedFileType? {
+        let ext = fileExtension.lowercased()
+        guard !ext.isEmpty, !nonPhotographicExtensions.contains(ext) else { return nil }
+        if sidecarExtensions.contains(ext) { return SupportedFileType(mediaKind: .sidecar) }
+        if additionalImageExtensions.contains(ext) { return SupportedFileType(mediaKind: .image) }
+        if additionalVideoExtensions.contains(ext) { return SupportedFileType(mediaKind: .video) }
+        guard let type = UTType(filenameExtension: ext) else { return nil }
+        if type.conforms(to: .image) { return SupportedFileType(mediaKind: .image) }
+        if type.conforms(to: .movie) { return SupportedFileType(mediaKind: .video) }
         return nil
+    }
+
+    static func isPhotoLibraryPackage(_ url: URL) -> Bool {
+        photoLibraryExtensions.contains(url.pathExtension.lowercased())
     }
 }
 

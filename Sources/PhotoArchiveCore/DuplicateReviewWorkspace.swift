@@ -704,7 +704,7 @@ public enum DuplicateReviewWorkspace {
             var start = 0
             for index in 0..<filled where nameBuffer[index] == 0 {
                 if index > start {
-                    names.append(String(cString: Array(nameBuffer[start...index])))
+                    names.append(String(decoding: nameBuffer[start..<index].map(UInt8.init(bitPattern:)), as: UTF8.self))
                 }
                 start = index + 1
             }

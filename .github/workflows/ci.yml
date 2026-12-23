@@ -10,31 +10,18 @@ permissions:
   contents: read
 
 jobs:
-  build-and-self-test:
+  # GitHub does not host macOS 27 runners yet, so the build, self-test and CLI checks run
+  # locally through scripts/maintainer.py. Move them here once a macos-27 image exists.
+  repository-checks:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 5
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Show Swift version
-        run: swift --version
-
       - name: Check public tree
         run: bash scripts/check-public-tree.sh
 
-      - name: Build
-        run: swift build
-
-      - name: Run synthetic self-test
-        run: swift run photoarchive-selftest
-
-      - name: Check CLI privacy, root commands and scan diagnostics
-        run: bash scripts/test-cli.sh
-
       - name: Check maintainer verification planning
         run: python3 scripts/test-maintainer.py
-
-      - name: Check CLI startup
-        run: swift run photoarchive doctor

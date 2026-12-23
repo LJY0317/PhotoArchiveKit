@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 
 struct MetadataProbe {
-    static let cacheVersion = 1
+    static let cacheVersion = 2
 
     static func probe(_ pending: PendingFile) async -> ProbedResource {
         switch pending.type.mediaKind {
@@ -39,17 +39,10 @@ struct MetadataProbe {
         let captureTime = imageCaptureTime(properties: properties)
             ?? fallbackCaptureTime(createdAt: pending.createdAt)
 
-        let identifier: String?
-        if pending.type.isPotentialLivePhotoStill {
-            identifier = livePhotoStillIdentifier(properties: properties)
-        } else {
-            identifier = nil
-        }
-
         return makeResource(
             pending,
             captureTime: captureTime,
-            rawIdentifier: identifier,
+            rawIdentifier: livePhotoStillIdentifier(properties: properties),
             timedMetadataStatus: .notApplicable,
             metadataProbeFailed: false
         )
@@ -60,13 +53,9 @@ struct MetadataProbe {
 
         do {
             let metadata = try await asset.loadMetadata(for: .quickTimeMetadata)
-            let identifier = pending.type.isPotentialLivePhotoVideo
-                ? await quickTimeString(
-                    metadata.first(where: {
-                        $0.identifier == .quickTimeMetadataContentIdentifier
-                    })
-                )
-                : nil
+            let identifier = await quickTimeString(metadata.first(where: {
+                $0.identifier == .quickTimeMetadataContentIdentifier
+            }))
 
             let creationItem = metadata.first(where: {
                 $0.identifier == .quickTimeMetadataCreationDate
@@ -92,12 +81,16 @@ struct MetadataProbe {
                 metadataProbeFailed: false
             )
         } catch {
+            // MKV, AVI, MTS and similar containers are outside AVFoundation. They hold
+            // no Live Photo identity, so an installed ffprobe only has to supply a date.
+            let probed = ExternalVideoTool.creationDate(of: pending.url)
             return makeResource(
                 pending,
-                captureTime: fallbackCaptureTime(createdAt: pending.createdAt),
+                captureTime: quickTimeCaptureTime(originalString: probed.creationTime, dateValue: nil)
+                    ?? fallbackCaptureTime(createdAt: pending.createdAt),
                 rawIdentifier: nil,
                 timedMetadataStatus: .notApplicable,
-                metadataProbeFailed: true
+                metadataProbeFailed: !probed.isReadable
             )
         }
     }

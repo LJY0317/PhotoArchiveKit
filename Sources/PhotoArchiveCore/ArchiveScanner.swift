@@ -92,6 +92,15 @@ public final class ArchiveScanner {
         try catalog.duplicateReviewResourceDetails(resourceIDs: resourceIDs)
     }
 
+    public func integrityFindings() throws -> [IntegrityFinding] {
+        try catalog.integrityFindings()
+    }
+
+    /// Trust the current bytes from now on. Never touches the file itself.
+    public func acceptIntegrityFinding(_ finding: IntegrityFinding) throws {
+        try catalog.removeIntegrityFinding(rootID: finding.rootID, relativePath: finding.relativePath)
+    }
+
     public func makeArchivePlan(
         from report: ScanReport,
         destinationURL: URL
@@ -255,10 +264,8 @@ public final class ArchiveScanner {
 
             finishPhase(.metadata)
             if options.computeExactDuplicates {
-                warnings.append(contentsOf: try await hashDuplicateCandidates(
+                warnings.append(contentsOf: await hashDuplicateCandidates(
                     resources: &resources,
-                    roots: roots,
-                    engine: options.exactDuplicateEngine,
                     maxConcurrency: min(options.maxConcurrentProbes, 4),
                     progressHandler: progressHandler
                 ))
@@ -286,6 +293,12 @@ public final class ArchiveScanner {
                 totalUnitCount: 1
             ))
             try catalog.withTransaction {
+                try catalog.persistExcludedFiles(sessionID: sessionID, counts: enumeration.excluded)
+                let portableHashes = portableArchiveHashes(roots: roots)
+                warnings.append(contentsOf: try catalog.recordIntegrityFindings(
+                    resources: resources,
+                    portableHashes: portableHashes
+                ))
                 try catalog.persistResources(sessionID: sessionID, resources: &resources)
                 _ = try catalog.persistAssets(sessionID: sessionID, resources: &resources)
                 let recognizedSidecars = try catalog.persistSidecarAssociations(
@@ -307,6 +320,7 @@ public final class ArchiveScanner {
 
                 let reportParts = buildReportParts(
                     roots: roots,
+                    excludedFileCounts: enumeration.excluded,
                     resources: resources,
                     duplicateGroups: internalDuplicateGroups,
                     duplicateGroupIDs: duplicateGroupIDs,
@@ -321,11 +335,6 @@ public final class ArchiveScanner {
                     sourceFolderSemanticsCapturedRootIDs: sourceFolderSemanticsCapturedRootIDs,
                     recognizedSidecars: recognizedSidecars
                 )
-                try catalog.persistEvents(
-                    sessionID: sessionID,
-                    events: reportParts.events
-                )
-
                 let completedAt = Date()
                 let summary = ScanSummary(
                     rootCount: roots.count,
@@ -377,6 +386,12 @@ public final class ArchiveScanner {
                 duration: Int((ProcessInfo.processInfo.systemUptime - observationStart) * 1000),
                 phases: phaseMilliseconds
             )
+            // A folder that was read only partly, or came up empty, says nothing about what is missing.
+            let readRoots = Set(enumeration.files.map(\.root.id)).subtracting(
+                enumeration.warnings.filter { $0.code != "photo_library_skipped" }.compactMap(\.rootID)
+            )
+            try? catalog.removeRecordsOfMissingFiles(sessionID: sessionID, rootIDs: readRoots.sorted(), now: Date())
+            try? catalog.compactIfWorthwhile()
             try? catalog.recordScanObservation(
                 sessionID: sessionID,
                 scope: ScanObservation.scopeKey(roots: roots, options: options),
@@ -421,7 +436,7 @@ public final class ArchiveScanner {
         roots: [RootDescriptor],
         registeredOwnershipPaths: Set<String>,
         progressHandler: ScanProgressHandler?
-    ) throws -> (files: [PendingFile], warnings: [ScanWarning]) {
+    ) throws -> (files: [PendingFile], excluded: [String: [String: Int]], warnings: [ScanWarning]) {
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isDirectoryKey,
@@ -433,6 +448,7 @@ public final class ArchiveScanner {
             .fileResourceIdentifierKey
         ]
         var pending: [PendingFile] = []
+        var excluded: [String: [String: Int]] = [:]
         var warnings: [ScanWarning] = []
 
         for root in roots {
@@ -474,10 +490,19 @@ public final class ArchiveScanner {
                         enumerator.skipDescendants()
                         continue
                     }
-                    guard values.isRegularFile == true,
-                          values.isSymbolicLink != true,
-                          let type = SupportedFileTypes.classify(url: url)
-                    else {
+                    if values.isDirectory == true, SupportedFileTypes.isPhotoLibraryPackage(url) {
+                        warnings.append(ScanWarning(
+                            code: "photo_library_skipped",
+                            message: "An Apple photo library was not scanned. Export its originals to a folder to include them.",
+                            rootID: root.id,
+                            relativePath: relativePath(of: url, under: root.url)
+                        ))
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                    guard let type = SupportedFileTypes.classify(url: url) else {
+                        excluded[root.id, default: [:]][url.pathExtension.lowercased(), default: 0] += 1
                         continue
                     }
 
@@ -511,6 +536,7 @@ public final class ArchiveScanner {
             files: pending.sorted {
                 ($0.root.label, $0.relativePath) < ($1.root.label, $1.relativePath)
             },
+            excluded: excluded,
             warnings: warnings
         )
     }
@@ -558,45 +584,49 @@ public final class ArchiveScanner {
         }
     }
 
+    /// Hashes recorded on the archive drive itself, keyed by root and relative path.
+    private func portableArchiveHashes(
+        roots: [RootDescriptor],
+        onInvalid: (RootDescriptor) -> Void = { _ in }
+    ) -> [String: [String: PortableHashEvidence]] {
+        var output: [String: [String: PortableHashEvidence]] = [:]
+        for root in roots where root.kind == .archive {
+            guard let markerKey = root.markerKey else { continue }
+            do {
+                output[root.id] = try ArchiveRootInventoryStore.portableHashCache(
+                    rootURL: root.url,
+                    markerKey: markerKey
+                )
+            } catch {
+                onInvalid(root)
+            }
+        }
+        return output
+    }
+
     private func reusePortableArchiveHashes(
         resources: inout [ProbedResource],
         roots: [RootDescriptor]
     ) -> (count: Int, warnings: [ScanWarning]) {
         var reused = 0
         var warnings: [ScanWarning] = []
-
-        for root in roots where root.kind == .archive {
-            guard let markerKey = root.markerKey else { continue }
-            let cache: [String: PortableHashEvidence]
-            do {
-                cache = try ArchiveRootInventoryStore.portableHashCache(
-                    rootURL: root.url,
-                    markerKey: markerKey
-                )
-            } catch {
-                warnings.append(ScanWarning(
-                    code: "archive_inventory_cache_invalid",
-                    message: "The portable archive inventory could not be used as a hash cache; files will be verified normally.",
-                    rootID: root.id
-                ))
-                continue
-            }
-
-            guard !cache.isEmpty else { continue }
-            for index in resources.indices where resources[index].root.id == root.id {
-                guard resources[index].mediaKind != .sidecar,
-                      resources[index].exactHash == nil,
-                      let evidence = cache[resources[index].relativePath],
-                      evidence.byteSize == resources[index].byteSize,
-                      modificationTimesMatch(evidence.modifiedAt, resources[index].modifiedAt)
-                else {
-                    continue
-                }
-                resources[index].exactHash = evidence.exactHash
-                reused += 1
-            }
+        let hashes = portableArchiveHashes(roots: roots) { root in
+            warnings.append(ScanWarning(
+                code: "archive_inventory_cache_invalid",
+                message: "The portable archive inventory could not be used as a hash cache; files will be verified normally.",
+                rootID: root.id
+            ))
         }
-
+        for index in resources.indices {
+            guard resources[index].mediaKind != .sidecar,
+                  resources[index].exactHash == nil,
+                  let evidence = hashes[resources[index].root.id]?[resources[index].relativePath],
+                  evidence.byteSize == resources[index].byteSize,
+                  modificationTimesMatch(evidence.modifiedAt, resources[index].modifiedAt)
+            else { continue }
+            resources[index].exactHash = evidence.exactHash
+            reused += 1
+        }
         return (reused, warnings)
     }
 
@@ -612,40 +642,6 @@ public final class ArchiveScanner {
     }
 
     private func hashDuplicateCandidates(
-        resources: inout [ProbedResource],
-        roots: [RootDescriptor],
-        engine: ExactDuplicateEngine,
-        maxConcurrency: Int,
-        progressHandler: ScanProgressHandler?
-    ) async throws -> [ScanWarning] {
-        switch engine {
-        case .native:
-            return await hashNativeDuplicateCandidates(
-                resources: &resources,
-                maxConcurrency: maxConcurrency,
-                progressHandler: progressHandler
-            )
-        case .czkawka:
-            return try await hashCzkawkaDuplicateCandidates(
-                resources: &resources,
-                roots: roots,
-                maxConcurrency: maxConcurrency,
-                progressHandler: progressHandler
-            )
-        case .automatic:
-            // Real-library benchmarking showed that running Czkawka candidate discovery
-            // and then re-reading every candidate for native SHA-256 verification was
-            // slightly slower than native exact comparison alone. Keep automatic mode
-            // deterministic and single-pass until an integration can avoid double work.
-            return await hashNativeDuplicateCandidates(
-                resources: &resources,
-                maxConcurrency: maxConcurrency,
-                progressHandler: progressHandler
-            )
-        }
-    }
-
-    private func hashNativeDuplicateCandidates(
         resources: inout [ProbedResource],
         maxConcurrency: Int,
         progressHandler: ScanProgressHandler?
@@ -681,35 +677,6 @@ public final class ArchiveScanner {
             resources: &resources,
             maxConcurrency: maxConcurrency,
             stage: .hashingIntegrity,
-            progressHandler: progressHandler
-        )
-    }
-
-    private func hashCzkawkaDuplicateCandidates(
-        resources: inout [ProbedResource],
-        roots: [RootDescriptor],
-        maxConcurrency: Int,
-        progressHandler: ScanProgressHandler?
-    ) async throws -> [ScanWarning] {
-        let groups = try CzkawkaExactCandidateAdapter.exactCandidateGroups(roots: roots)
-        let indexByPath = Dictionary(uniqueKeysWithValues: resources.indices.map { index in
-            (resources[index].url.standardizedFileURL.path, index)
-        })
-
-        var candidateIndices = Set<Int>()
-        for group in groups {
-            let indices = group.compactMap { path in
-                indexByPath[URL(fileURLWithPath: path).standardizedFileURL.path]
-            }
-            guard indices.count > 1 else { continue }
-            candidateIndices.formUnion(indices)
-        }
-
-        return await hashCandidateIndices(
-            candidateIndices.filter { resources[$0].exactHash == nil }.sorted(),
-            resources: &resources,
-            maxConcurrency: maxConcurrency,
-            stage: .hashingDuplicates,
             progressHandler: progressHandler
         )
     }
@@ -839,6 +806,7 @@ public final class ArchiveScanner {
 
     private func buildReportParts(
         roots: [RootDescriptor],
+        excludedFileCounts: [String: [String: Int]],
         resources: [ProbedResource],
         duplicateGroups: [InternalDuplicateGroup],
         duplicateGroupIDs: [Data: String],
@@ -944,7 +912,8 @@ public final class ArchiveScanner {
                 recognizedSidecars: recognizedSidecarCount,
                 unrecognizedSidecars: max(totalSidecars - recognizedSidecarCount, 0),
                 metadataProbeFailures: rootResources.filter(\.metadataProbeFailed).count,
-                sourceFolderSemanticsCaptured: sourceFolderSemanticsCapturedRootIDs.contains(root.id)
+                sourceFolderSemanticsCaptured: sourceFolderSemanticsCapturedRootIDs.contains(root.id),
+                excludedFileCounts: excludedFileCounts[root.id] ?? [:]
             )
         }
         .sorted { ($0.label, $0.rootID) < ($1.label, $1.rootID) }

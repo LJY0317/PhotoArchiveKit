@@ -540,6 +540,12 @@ public enum ArchivePlanner {
                 return "Media/" + prefix
             }
         }
+        // Takeout dates carry an instant but no local time, so read the year on this Mac's clock.
+        if let instant = resources.compactMap(\.captureTime)
+            .filter({ $0.confidence != .fallback && $0.confidence != .unknown })
+            .compactMap(\.instant).min() {
+            return "Media/" + String(Calendar(identifier: .gregorian).component(.year, from: instant))
+        }
         return "Media/Undated"
     }
 
