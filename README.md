@@ -12,7 +12,7 @@ The project is intentionally small and session-based. It does not run a backgrou
 1. **Agent-private by design.** The local process may read media and compute metadata/hashes, but normal AI-agent workflows use `--agent-json`, which omits media bytes, previews, filenames, paths, exact byte sizes, capture timestamps, raw hashes, Live Photo identifiers, GPS, and other file-level private details.
 2. **Live Photos are logical units.** A validated still + paired video is treated as one asset for copy, move, rename, quarantine, archive, deletion, and provider projection.
 3. **Media stays ordinary and recoverable.** Files remain normal photo and video files on the filesystem. SQLite stores relationships, provenance, collections, root roles, and operation state that folders alone cannot express.
-4. **Exact duplicate is not perceptual similarity.** Byte-identical redundancy can become an automatic candidate after local verification. Similar photos are only shown for comparison. For versions of one video the app can suggest which are fully contained in a better one; a person confirms every move.
+4. **Exact duplicate is not perceptual similarity.** Byte-identical redundancy can become an automatic candidate after local verification. For versions of one photo or video the app can suggest those that have nothing the better one lacks. Different shots are only shown for comparison, and a person confirms every move.
 5. **Mutation is explicit and reversible.** Scan/plan paths are read-only by default. Cleanup uses Trash or an explicitly configured quarantine; permanent deletion is not implemented.
 
 ## Current status
@@ -46,7 +46,7 @@ Not complete or intentionally deferred:
 
 - permanent deletion;
 - automatic/background synchronization or filesystem watching;
-- automatic selection among similar photos;
+- automatic selection among different shots, such as a burst;
 - cloud upload or synchronization;
 - always-on filesystem monitoring;
 - general gallery/search/OCR/face-recognition features.
@@ -157,7 +157,7 @@ swift run photoarchive plan \
   --takeout "~/Pictures/Takeout"
 ```
 
-In the app, **똑같은 파일** shows byte-identical groups. One action selects every suggested copy; nothing moves until the summary is confirmed, and at least one item of each group always stays. **폴더** adds, excludes, removes and sets the purpose of folders. **보관 상태** lists possibly damaged files and files left out of the scan.
+In the app, **똑같은 파일** shows byte-identical groups. One action selects every suggested copy; nothing moves until the summary is confirmed, and at least one item of each group always stays. Each card says why its item is suggested to stay and stresses what differs; **자세한 정보 보기** unfolds the rest on every card of the group, row by row. **폴더 관리** adds, excludes, removes and sets the purpose of folders. **파일 상태** lists possibly damaged files and files left out of the scan.
 
 Launch or refresh the GUI with `scripts/run-app.sh`. It rebuilds the single local `.build/PhotoArchiveKit.app`, closes an older running review process, and opens the newly built app instead of keeping versioned app copies.
 
@@ -205,6 +205,8 @@ swift run photoarchive similar --agent-json --summary
 Results come in three kinds. `same_content` is one picture or video saved at another size, quality or format. `same_footage` is one video in versions of different length or editing. `same_moment` is a burst, retake or edited version: similar according to Vision and captured within minutes. `--sensitivity strict|standard|broad` widens or narrows the last kind. Features are cached in the catalog, so later runs only read new files. The app's settings show the size of this cache and can clear it.
 
 Videos are compared along their whole length: small pictures taken every half second (less often in videos over 20 minutes) are lined up by how the scene changes, so a trimmed copy is placed on the video it came from. For each group the app marks the version to keep, judged in this order: no scene missing, sound, resolution, HDR, frame rate, and original date and camera details. Only versions that lose on none of these are suggested for removal; the others say what they alone have, such as a scene, a better picture or a caption. Not checked: whether the sound itself was replaced, and changes too small to show in a 12×12 picture, such as a tiny watermark.
+
+Versions of one photo follow the same idea. The app suggests removing a smaller or more compressed copy, unless it alone has something: Live Photo motion, a capture date, camera details, a RAW file, or a visible edit such as a caption. When a HEIC and a JPEG are equally large, nothing tells which was the original, so the choice is left to a person. A very small edit, such as a corner date stamp, can go unnoticed.
 
 Similarity never becomes cleanup authority. The command is read-only. The app moves only items a person selected, keeps at least one per group, treats a Live Photo as one item, leaves archive and read-only folders alone, and re-verifies each file right before moving it. Heavily cropped pictures and videos, and videos played at another speed, are not matched.
 

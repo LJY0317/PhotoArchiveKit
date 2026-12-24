@@ -638,19 +638,7 @@ public enum DuplicateReviewPresentationBuilder {
             return occurrenceRationale
         }
 
-        switch item.reason {
-        case .preferredNonTakeoutExactCopy,
-                .takeoutSourceFolderSemanticsCaptured,
-                .takeoutCollectionSemanticsPending:
-            return .sourceSemantics
-        case .canonicalExactCopy,
-                .canonicalLocalLivePhotoOccurrence,
-                .livePhotoCanonicalCoverage,
-                .livePhotoIncompleteOccurrenceExactCoverage,
-                .noCompletePreferredLivePhoto,
-                .uncoveredLivePhotoVariant:
-            break
-        }
+        if item.reason == .takeoutCollectionSemanticsPending { return .sourceSemantics }
 
         guard item.preferredResources.count == 1,
               let preferred = item.preferredResources.first,

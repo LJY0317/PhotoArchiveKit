@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Synchronization
 
 /// Optional, user-installed ffmpeg/ffprobe. Used only for containers that
 /// AVFoundation cannot open; every other path stays on system frameworks.
@@ -14,6 +15,7 @@ enum ExternalVideoTool {
             let width: Int?
             let height: Int?
             let codec_type: String?
+            let codec_name: String?
             let color_space: String?
             let color_transfer: String?
             let avg_frame_rate: String?
@@ -35,6 +37,7 @@ enum ExternalVideoTool {
         let width: Int
         let height: Int
         let assumesRec709: Bool
+        let codec: String?
         let traits: VideoTraits
     }
 
@@ -47,6 +50,7 @@ enum ExternalVideoTool {
         let rate = (stream.avg_frame_rate ?? "").split(separator: "/").compactMap { Double($0) }
         return Geometry(
             duration: duration, width: width, height: height, assumesRec709: isUntagged && height >= 720,
+            codec: stream.codec_name,
             traits: VideoTraits(
                 hasAudio: probe.streams?.contains { $0.codec_type == "audio" } ?? false,
                 isHDR: ["smpte2084", "arib-std-b67"].contains(stream.color_transfer),
@@ -94,7 +98,7 @@ enum ExternalVideoTool {
 
     private static func probe(_ url: URL) -> Probe? {
         guard let ffprobe, let data = run(ffprobe, [
-            "-v", "error", "-show_entries", "format=duration:format_tags:stream=codec_type,width,height,color_space,color_transfer,avg_frame_rate",
+            "-v", "error", "-show_entries", "format=duration:format_tags:stream=codec_type,codec_name,width,height,color_space,color_transfer,avg_frame_rate",
             "-of", "json", argument(for: url)
         ]) else { return nil }
         return try? JSONDecoder().decode(Probe.self, from: data)
@@ -124,4 +128,51 @@ enum ExternalVideoTool {
         process.waitUntilExit()
         return process.terminationStatus == 0 && !data.isEmpty ? data : nil
     }
+}
+
+/// What a person sees of a video that macOS itself cannot open. Nothing without ffmpeg.
+public struct ExternalVideoPreview: Sendable {
+    public let width: Int
+    public let height: Int
+    public let duration: Double
+    public let codec: String?
+    public let traits: VideoTraits
+
+    /// One tool at a time, so scrolling through many such videos stays cheap.
+    private static let queue = DispatchQueue(label: "photoarchive.external-video-preview", qos: .userInitiated)
+
+    public static func read(_ url: URL) async -> ExternalVideoPreview? {
+        await onQueue {
+            ExternalVideoTool.geometry(of: url).map {
+                ExternalVideoPreview(width: $0.width, height: $0.height, duration: $0.duration, codec: $0.codec, traits: $0.traits)
+            }
+        }
+    }
+
+    public static func image(of url: URL, maxPixelSize: Int) async -> CGImage? {
+        await onQueue {
+            guard let geometry = ExternalVideoTool.geometry(of: url) else { return nil }
+            // Videos often begin with a black picture.
+            return ExternalVideoTool.frame(
+                of: url, at: min(geometry.duration / 10, 3), geometry: geometry, maxPixelSize: maxPixelSize
+            )
+        }
+    }
+
+    private static func onQueue<Value: Sendable>(_ work: @escaping @Sendable () -> Value?) async -> Value? {
+        let isCancelled = CancellationFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async { continuation.resume(returning: isCancelled.value ? nil : work()) }
+            }
+        } onCancel: {
+            isCancelled.set()
+        }
+    }
+}
+
+private final class CancellationFlag: Sendable {
+    private let state = Mutex(false)
+    var value: Bool { state.withLock { $0 } }
+    func set() { state.withLock { $0 = true } }
 }

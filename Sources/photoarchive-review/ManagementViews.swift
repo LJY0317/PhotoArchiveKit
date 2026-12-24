@@ -29,7 +29,7 @@ struct ConditionView: View {
                     }
                 }
                 HStack {
-                    Text("모든 파일을 끝까지 읽어 이전 기록과 비교합니다. 파일이 많으면 오래 걸립니다.")
+                    Text("파일이 많으면 오래 걸립니다.")
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button("모든 파일 확인") { model.verifyContents() }.disabled(!model.canScan)
@@ -37,7 +37,7 @@ struct ConditionView: View {
             } header: {
                 Text("파일 손상")
             } footer: {
-                Text("수정 날짜는 그대로인데 내용이 달라진 파일을 보여 줍니다. 디스크 문제로 손상되었거나, 날짜를 바꾸지 않는 앱이 고친 파일일 수 있습니다.")
+                Text("수정 날짜는 그대로인데 내용이 달라진 파일입니다. 손상되었거나 다른 앱이 고쳤을 수 있습니다.")
             }
 
             Section {
@@ -56,11 +56,11 @@ struct ConditionView: View {
             } header: {
                 Text("검사에서 제외된 파일")
             } footer: {
-                Text("사진이나 동영상이 아니어서 검사하지 않은 파일입니다. 사진 앱 보관함에 있는 사진은 사진 앱에서 원본을 내보내면 검사할 수 있습니다.")
+                Text("사진 앱 보관함의 사진은 원본을 내보내면 검사할 수 있습니다.")
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("보관 상태")
+        .navigationTitle("파일 상태")
         .confirmationDialog(
             "이 파일의 지금 내용을 정상으로 볼까요?",
             isPresented: Binding(get: { accepting != nil }, set: { if !$0 { accepting = nil } }),
@@ -95,16 +95,16 @@ struct FoldersView: View {
                 Button("폴더 추가…", systemImage: "plus") { isAdding = true }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("**기본** — 겹치는 파일을 찾아 정리할 수 있습니다.")
-                    Text("**장기 보관** — 보관용 사본으로 보고 우선해서 남깁니다.")
-                    Text("**읽기 전용** — 비교에만 쓰고 파일을 옮기지 않습니다.")
+                    Text("**기본** — 겹치는 파일을 정리합니다.")
+                    Text("**우선 보관** — 이 폴더의 파일을 먼저 남깁니다.")
+                    Text("**잠금** — 비교만 하고 옮기지 않습니다.")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
         .disabled(model.isBusy)
-        .navigationTitle("폴더")
+        .navigationTitle("폴더 관리")
         .dropDestination(for: URL.self) { urls, _ in
             let folders = urls.filter(\.hasDirectoryPath)
             if !folders.isEmpty, !model.isBusy { model.addFolders(folders) }
@@ -160,11 +160,12 @@ private struct FolderRow: View {
                 set: { model.setPurpose($0, for: root) }
             )) {
                 Text("기본").tag(RootUserPurpose.standard)
-                Text("장기 보관").tag(RootUserPurpose.archive)
-                Text("읽기 전용").tag(RootUserPurpose.readOnly)
+                Text("우선 보관").tag(RootUserPurpose.archive)
+                Text("잠금").tag(RootUserPurpose.readOnly)
             }
             .labelsHidden()
-            .fixedSize()
+            // As wide as the longest purpose, so the column before it lines up in every row.
+            .frame(width: 110, alignment: .trailing)
             Menu {
                 Button("Finder에서 보기") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root.canonicalPath)])

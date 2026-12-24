@@ -1,5 +1,6 @@
 import Accelerate
 import Foundation
+import UniformTypeIdentifiers
 
 public enum SimilarMediaKind: String, Codable, Sendable, CaseIterable {
     /// The same picture or video saved at another size, quality or format.
@@ -32,10 +33,11 @@ public struct SimilarMediaMember: Sendable, Equatable, Identifiable {
     public let pixelHeight: Int
     public let duration: Double?
     public let isLivePhoto: Bool
+    public let videoTraits: VideoTraits?
     /// Highest quality in the group. A viewing aid, never authority to remove the others.
     public internal(set) var isBestQuality: Bool
-    /// Present for versions of one recording.
-    public internal(set) var advice: VideoAdvice?
+    /// Present for versions of one picture or recording, not for different shots of one moment.
+    public internal(set) var advice: KeepAdvice?
 
     public var id: String { assetID }
     public var pixelCount: Int { pixelWidth * pixelHeight }
@@ -108,6 +110,18 @@ public enum SimilarMediaFinder {
                 pixelCount: member.pixelCount,
                 traits: feature.traits ?? VideoTraits(hasAudio: false, isHDR: false, frameRate: 0, hasCameraDetails: false),
                 hasDate: time.isKnown
+            )
+        }
+
+        var photo: PhotoCandidate {
+            let resource = member.representative
+            return PhotoCandidate(
+                pixelCount: member.pixelCount,
+                byteSize: resource.byteSize,
+                type: UTType(filenameExtension: (resource.fileName as NSString).pathExtension),
+                isLivePhoto: member.isLivePhoto,
+                hasDate: time.isKnown,
+                hasCameraDate: time.isKnown && resource.captureTime?.source == .exifDateTimeOriginal
             )
         }
     }
@@ -245,6 +259,7 @@ public enum SimilarMediaFinder {
                     pixelHeight: feature.pixelHeight,
                     duration: feature.duration,
                     isLivePhoto: resources.contains { $0.role == .pairedVideo } && resources.contains { $0.role == .photo },
+                    videoTraits: feature.traits,
                     isBestQuality: false
                 ),
                 feature: feature,
@@ -519,7 +534,7 @@ public enum SimilarMediaFinder {
             let members = ([leader] + others).sorted()
             used.formUnion(members)
 
-            func advice(keeping kept: Int) -> [Int: VideoAdvice] {
+            func advice(keeping kept: Int) -> [Int: KeepAdvice] {
                 members.reduce(into: [:]) { result, index in
                     result[index] = index == kept ? .keep : VideoKeeper.advice(
                         for: items[index].candidate, keeping: items[kept].candidate,
@@ -527,10 +542,7 @@ public enum SimilarMediaFinder {
                     )
                 }
             }
-            // Members are in order of quality, so the first with the most redundant others is best.
-            let choices = members.map { (index: $0, advice: advice(keeping: $0)) }
-            let most = choices.map { $0.advice.values.count { $0 == .redundant } }.max() ?? 0
-            let choice = choices.first { $0.advice.values.count { $0 == .redundant } == most }!
+            let choice = bestChoice(members, advice: advice)
             let ordered = [choice.index] + members.filter { $0 != choice.index }
             lesser.formUnion(ordered.dropFirst())
             let isWhole = others.allSatisfy {
@@ -545,7 +557,7 @@ public enum SimilarMediaFinder {
                 members: ordered.map { index in
                     var member = items[index].member
                     member.isBestQuality = index == members[0]
-                    member.advice = most == 0 && index == choice.index ? nil : choice.advice[index]
+                    member.advice = choice.advice[index]
                     return member
                 }
             ))
@@ -555,6 +567,30 @@ public enum SimilarMediaFinder {
     }
 
     // MARK: - Grouping
+
+    /// The member that makes the most others redundant. Members come in order of quality, so
+    /// the best of equals wins. Nothing is marked to keep when nothing would be redundant.
+    private static func bestChoice(
+        _ members: [Int], advice: (Int) -> [Int: KeepAdvice]
+    ) -> (index: Int, advice: [Int: KeepAdvice]) {
+        let choices = members.map { (index: $0, advice: advice($0)) }
+        let counts = choices.map { $0.advice.values.count { $0 == .redundant } }
+        let most = counts.max() ?? 0
+        var choice = choices[counts.firstIndex(of: most) ?? 0]
+        if most == 0 { choice.advice[choice.index] = nil }
+        return choice
+    }
+
+    private static func photoAdvice(_ items: [Item], _ members: [Int], keeping kept: Int) -> [Int: KeepAdvice] {
+        members.reduce(into: [:]) { result, index in
+            if index == kept { return result[index] = .keep }
+            switch items[index].feature.frames[0].hasNoVisibleDifference(from: items[kept].feature.frames[0]) {
+            case true?: result[index] = items[index].photo.advice(keeping: items[kept].photo)
+            case false?: result[index] = .isEdited
+            case nil: break
+            }
+        }
+    }
 
     /// Every member must match the group's best item directly. Following links from member
     /// to member would chain unrelated pictures into one group.
@@ -575,14 +611,21 @@ public enum SimilarMediaFinder {
                 used.insert(leader)
                 // The best version still takes part in moment groups; its lesser copies do not.
                 if kind == .sameContent { redundant.formUnion(members) }
-                let all = [leader] + members
+                var all = [leader] + members
+                var advice: [Int: KeepAdvice] = [:]
+                if kind == .sameContent, mediaKind == .image {
+                    let choice = bestChoice(all) { photoAdvice(items, all, keeping: $0) }
+                    advice = choice.advice
+                    all = [choice.index] + all.filter { $0 != choice.index }
+                }
                 output.append(SimilarMediaGroup(
                     id: "S-\(kind.rawValue)-\(items[leader].member.assetID)",
                     kind: kind,
                     mediaKind: mediaKind,
-                    members: all.enumerated().map { offset, index in
+                    members: all.map { index in
                         var member = items[index].member
-                        member.isBestQuality = offset == 0
+                        member.isBestQuality = index == leader
+                        member.advice = advice[index]
                         return member
                     }
                 ))

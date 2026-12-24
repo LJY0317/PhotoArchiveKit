@@ -19,4 +19,5 @@ if pgrep -x photoarchive-review >/dev/null 2>&1; then
     done
 fi
 
-open "$APP_DIR"
+# -n: Launch Services may still list the copy that just quit and refuse a plain open.
+open -n "$APP_DIR"

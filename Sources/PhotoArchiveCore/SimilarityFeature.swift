@@ -5,11 +5,11 @@ import ImageIO
 import Vision
 
 /// What decides which of several copies of one video is worth keeping, besides its size.
-struct VideoTraits: Codable, Sendable {
-    let hasAudio: Bool
-    let isHDR: Bool
-    let frameRate: Double
-    let hasCameraDetails: Bool
+public struct VideoTraits: Codable, Sendable, Equatable {
+    public let hasAudio: Bool
+    public let isHDR: Bool
+    public let frameRate: Double
+    public let hasCameraDetails: Bool
 }
 
 /// What one photo, or a few evenly spaced frames of one video, looks like.
@@ -213,6 +213,13 @@ extension SimilarityFeature.Frame {
         let square = centered.reduce(0) { $0 + $1 * $1 }
         guard square / Float(max(colors.count, 1)) > 36 else { return nil }
         return centered.map { $0 / square.squareRoot() }
+    }
+
+    /// Stricter than `hasSamePixels`: no part of the picture may differ visibly, as it would
+    /// after adding a caption. Nil for nearly blank pictures.
+    func hasNoVisibleDifference(from other: SimilarityFeature.Frame) -> Bool? {
+        guard let same = hasSamePixels(as: other) else { return nil }
+        return same && zip(colors, other.colors).allSatisfy { abs(Int($0) - Int($1)) <= 24 }
     }
 
     /// True when the pixels agree, allowing for scaling and recompression.

@@ -10,6 +10,9 @@ enum MediaAwarenessChecks {
         try await checkFormats(in: folder("formats", temporary))
         try await checkSilentChanges(in: folder("integrity", temporary))
         try await checkTakeoutNames(in: folder("takeout", temporary))
+        try await checkDatedCopyStays(in: folder("dated-copy", temporary))
+        try checkPhotoAdvice()
+        try await checkCaptionedPhotos(in: folder("captioned-photos", temporary))
         try await checkSimilarPhotos(in: folder("similar-photos", temporary))
         try await checkSimilarVideos(in: folder("similar-videos", temporary))
         try await checkVideoVersions(in: folder("video-versions", temporary))
@@ -144,6 +147,27 @@ enum MediaAwarenessChecks {
         try expect(report.roots[0].unrecognizedSidecars == 0, "every synthetic sidecar should be paired")
     }
 
+    /// Of two identical files the dated one stays, even when the other was added first.
+    private static func checkDatedCopyStays(in base: URL) async throws {
+        let root = try folder("root", base)
+        let undated = try folder("Album", root).appendingPathComponent("20181001_174119.3gp")
+        let dated = try folder("Photos from 2018", root).appendingPathComponent("20181001_174119.3gp")
+        try Data("identical".utf8).write(to: undated)
+        try await Task.sleep(for: .milliseconds(1_100))
+        try Data("identical".utf8).write(to: dated)
+        let json = ["title": dated.lastPathComponent, "photoTakenTime": ["timestamp": "1538383279"]] as [String: Any]
+        try JSONSerialization.data(withJSONObject: json).write(to: dated.appendingPathExtension("json"))
+
+        let report = try await ArchiveScanner(catalogURL: base.appendingPathComponent("c.sqlite3")).scan(
+            roots: [ScanRoot(url: root, kind: .importSource, provenance: .googleTakeout)]
+        )
+        let item = ReconciliationPlanner.makePlan(from: report).items.first { $0.decision == .automaticRedundant }
+        try expect(
+            item?.preferredResources.map(\.relativePath) == ["Photos from 2018/20181001_174119.3gp"],
+            "the copy with a capture date must be kept, got \(item?.preferredResources.map(\.relativePath) ?? []) from \(report.resources.map { ($0.relativePath, $0.captureTime?.confidence) })"
+        )
+    }
+
     // MARK: - Similar media
 
     private static func checkSimilarPhotos(in base: URL) async throws {
@@ -186,13 +210,68 @@ enum MediaAwarenessChecks {
             same.allSatisfy { $0.members.first { $0.representative.fileName.contains("small") }?.isBestQuality == false },
             "a reduced copy must never be marked as the best quality"
         )
+        try expect(
+            same.allSatisfy { group in
+                group.members.filter { $0.advice == .redundant }.map(\.representative.fileName).allSatisfy { $0.contains("small") }
+                    && Set(group.members.map(\.advice)) == [.keep, .redundant, .isOtherFormat]
+            },
+            "only the reduced copy is redundant, got \(same.map { $0.members.map { ($0.representative.fileName, $0.advice) } })"
+        )
         let moments = similar.groups.filter { $0.kind == .sameMoment }
+        try expect(
+            moments.allSatisfy { $0.recommendedAssetID == nil && $0.members.allSatisfy { $0.advice == nil } },
+            "different shots must be left to a person"
+        )
         try expect(moments.count == 8 && moments.allSatisfy { $0.members.count == 2 }, "burst frames form a moment group")
 
         let again = try await SimilarMediaFinder.find(in: scan, catalogURL: catalog)
         try expect(again.reusedCount == again.analyzedCount && again.groups == similar.groups, "features must be cached")
         let agent = String(decoding: try JSONEncoder().encode(AgentSafeSimilarMediaReport(report: again)), as: UTF8.self)
         try expect(!agent.contains("original") && !agent.contains(root.path), "agent output exposed a file name")
+    }
+
+    /// A caption may leave two photos in one group, but never makes either redundant.
+    private static func checkCaptionedPhotos(in base: URL) async throws {
+        let root = try folder("root", base)
+        for seed in 1...8 {
+            let scene = SyntheticScene(seed: UInt64(seed)), time = "2024:05:0\(seed) 10:00:00"
+            try write(scene.image(width: 960, height: 720), to: root.appendingPathComponent("s\(seed)-plain.jpg"), time: time)
+            try write(
+                scene.image(width: 480, height: 360, hasCaption: true),
+                to: root.appendingPathComponent("s\(seed)-caption.jpg"), time: time
+            )
+        }
+        let catalog = base.appendingPathComponent("c.sqlite3")
+        let scan = try await ArchiveScanner(catalogURL: catalog).scan(roots: [ScanRoot(url: root, kind: .inbox)])
+        let members = try await SimilarMediaFinder.find(in: scan, catalogURL: catalog).groups.flatMap(\.members)
+        try expect(
+            members.contains { $0.advice == .isEdited } && !members.contains { $0.advice == .redundant },
+            "a captioned photo must not be suggested, got \(members.map { ($0.representative.fileName, $0.advice) })"
+        )
+    }
+
+    /// What each photo has that the one to keep would lose.
+    private static func checkPhotoAdvice() throws {
+        func photo(
+            _ pixels: Int, _ bytes: Int64, _ type: UTType, live: Bool = false, date: Bool = true, camera: Bool = true
+        ) -> PhotoCandidate {
+            PhotoCandidate(pixelCount: pixels, byteSize: bytes, type: type, isLivePhoto: live, hasDate: date, hasCameraDate: camera)
+        }
+        let original = photo(100, 50, .heic)
+        let cases: [(PhotoCandidate, KeepAdvice)] = [
+            (photo(40, 90, .jpeg), .redundant),
+            (photo(100, 90, .jpeg), .isOtherFormat),
+            (photo(120, 40, .jpeg), .hasBetterPicture),
+            (photo(100, 60, .heic), .hasBetterPicture),
+            (photo(40, 20, .jpeg, live: true), .hasMotion),
+            (photo(100, 90, .rawImage), .isOtherFormat)
+        ]
+        for (other, expected) in cases {
+            let found = other.advice(keeping: original)
+            try expect(found == expected, "photo advice should be \(expected), got \(found)")
+        }
+        let stripped = photo(200, 90, .jpeg, camera: false)
+        try expect(photo(100, 50, .jpeg).advice(keeping: stripped) == .hasOriginalDetails, "camera details must not be lost")
     }
 
     private static func checkSimilarVideos(in base: URL) async throws {
@@ -258,7 +337,7 @@ enum MediaAwarenessChecks {
         let found = similar.groups.map { group in
             Dictionary(uniqueKeysWithValues: group.members.map { ($0.representative.fileName, $0.advice) })
         }
-        let expected: [[String: VideoAdvice?]] = [
+        let expected: [[String: KeepAdvice?]] = [
             ["a-full.mov": .keep, "a-small.mp4": .redundant, "a-start-cut.mov": .redundant,
              "a-middle.mov": .redundant, "a-caption.mov": .isEdited],
             ["b-cut-large.mov": nil, "b-full-small.mov": .hasOtherScenes],
@@ -507,13 +586,18 @@ enum MediaAwarenessChecks {
 struct SyntheticScene {
     let seed: UInt64
 
-    func image(width: Int, height: Int, shift: Double = 0) -> CGImage {
+    func image(width: Int, height: Int, shift: Double = 0, hasCaption: Bool = false) -> CGImage {
         let context = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
         )!
         draw(in: context, width: width, height: height, shift: shift)
+        if hasCaption {
+            let unit = Double(width) / 960
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 60 * unit, y: 20 * unit, width: 200 * unit, height: 30 * unit))
+        }
         return context.makeImage()!
     }
 

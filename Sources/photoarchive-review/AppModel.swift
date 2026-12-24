@@ -26,6 +26,8 @@ final class AppModel {
     struct PendingCleanup: Identifiable {
         let id = UUID()
         let category: ReviewCategory
+        /// Item IDs by group. Marks outside these stay as they are.
+        let items: [String: Set<String>]
         let summary: DuplicateReviewCleanupReport
     }
 
@@ -49,6 +51,8 @@ final class AppModel {
     var marked: [ReviewCategory: [String: Set<String>]] = [:]
     var pendingCleanup: PendingCleanup?
     var errorMessage: String?
+    /// Where cleanup sends files, for wording. The move itself reads the setting again.
+    var movesToTrash = (try? PhotoArchiveSettingsStore.load())?.duplicateCleanupDestination.kind != .customQuarantine
 
     private var snapshot: Snapshot?
     private var similar: SimilarMediaReport?
@@ -161,10 +165,14 @@ final class AppModel {
 
     private func setGroups(_ new: [ReviewGroup], for category: ReviewCategory) {
         groups[category] = new
-        let valid = Dictionary(uniqueKeysWithValues: new.map { ($0.id, Set($0.movableItems.map(\.id))) })
-        marked[category] = (marked[category] ?? [:]).reduce(into: [:]) { result, entry in
-            let kept = entry.value.intersection(valid[entry.key] ?? [])
-            if !kept.isEmpty { result[entry.key] = kept }
+        let old = marked[category] ?? [:]
+        guard !old.isEmpty else { return }
+        // Duplicate groups are renumbered by every scan, so their marks follow the files.
+        let everyMark = old.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+        marked[category] = new.reduce(into: [:]) { result, group in
+            let marks = (category.isSimilar ? old[group.id] ?? [] : everyMark)
+                .intersection(group.movableItems.map(\.id))
+            if !marks.isEmpty, marks.count < group.items.count { result[group.id] = marks }
         }
     }
 
@@ -192,8 +200,8 @@ final class AppModel {
         groups[category]?.contains { $0.movableItems.contains(where: \.isSuggestedForCleanup) } ?? false
     }
 
-    /// Suggested are byte-identical copies, and videos fully contained in the one to keep.
-    /// Similar photos and other videos are always a person's choice.
+    /// Suggested are byte-identical copies, and versions of one photo or video that have
+    /// nothing the one to keep lacks. Different shots are always a person's choice.
     func markSuggested(_ category: ReviewCategory) {
         for group in groups[category] ?? [] where marked[category]?[group.id] == nil {
             let ids = Set(group.movableItems.filter(\.isSuggestedForCleanup).map(\.id))
@@ -213,17 +221,31 @@ final class AppModel {
     // MARK: - Moving
 
     func prepareCleanup(_ category: ReviewCategory) {
+        prepareCleanup(category, items: marked[category] ?? [:])
+    }
+
+    /// Moves one item right away, leaving what is marked elsewhere alone.
+    func prepareCleanup(of item: ReviewItem, in group: ReviewGroup, _ category: ReviewCategory) {
+        guard canMark(item, in: group, category) else { return }
+        prepareCleanup(category, items: [group.id: [item.id]])
+    }
+
+    private func prepareCleanup(_ category: ReviewCategory, items: [String: Set<String>]) {
         run(.moving) {
             self.pendingCleanup = PendingCleanup(
-                category: category, summary: try await self.clean(category, apply: false)
+                category: category, items: items,
+                summary: try await self.clean(category, items: items, apply: false)
             )
         }
     }
 
     func confirmCleanup(_ pending: PendingCleanup) {
         run(.moving) {
-            let result = try await self.clean(pending.category, apply: true)
-            self.marked[pending.category] = nil
+            let result = try await self.clean(pending.category, items: pending.items, apply: true)
+            for (groupID, ids) in pending.items {
+                let rest = (self.marked[pending.category]?[groupID] ?? []).subtracting(ids)
+                self.marked[pending.category]?[groupID] = rest.isEmpty ? nil : rest
+            }
             self.activity = .scanning
             // Reported first, so a failing rescan cannot hide that the move succeeded.
             self.notice = "파일 \(result.resourceCount)개를 \(Self.destinationPhrase(result)) 옮겼습니다."
@@ -235,12 +257,14 @@ final class AppModel {
         report.destinationKind == .systemTrash ? "휴지통으로" : "지정한 폴더로"
     }
 
-    private func clean(_ category: ReviewCategory, apply: Bool) async throws -> DuplicateReviewCleanupReport {
+    private func clean(
+        _ category: ReviewCategory, items marks: [String: Set<String>], apply: Bool
+    ) async throws -> DuplicateReviewCleanupReport {
         guard let snapshot else { throw DuplicateReviewCleanupError.noDecisions }
         let destination = try PhotoArchiveSettingsStore.resolvedDestination(
             PhotoArchiveSettingsStore.load().duplicateCleanupDestination
         )
-        let marks = marked[category] ?? [:], catalogURL = catalogURL
+        let catalogURL = catalogURL
         if category.isSimilar {
             guard let similar else { throw SimilarMediaCleanupError.nothingSelected }
             let ids = marks.values.reduce(into: Set<String>()) { $0.formUnion($1) }

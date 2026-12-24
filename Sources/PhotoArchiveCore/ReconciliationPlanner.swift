@@ -172,7 +172,7 @@ public enum ReconciliationPlanner {
         let reviewItems = items.filter { $0.decision == .review }
         return ReconciliationPlan(
             schemaVersion: 1,
-            policy: "canonical_exact_keeper_v6_staging_date_added",
+            policy: "canonical_exact_keeper_v7_capture_date_first",
             sessionID: report.sessionID,
             summary: ReconciliationPlanSummary(
                 automaticItemCount: automaticItems.count,

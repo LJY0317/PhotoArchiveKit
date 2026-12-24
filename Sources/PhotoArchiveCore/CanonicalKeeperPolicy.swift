@@ -73,6 +73,7 @@ enum CanonicalKeeperPolicy {
         let lhsScore = resourceScore(lhs, rootsByID: rootsByID, resourcesByKey: resourcesByKey)
         let rhsScore = resourceScore(rhs, rootsByID: rootsByID, resourcesByKey: resourcesByKey)
         if lhsScore.rootRank != rhsScore.rootRank { return lhsScore.rootRank < rhsScore.rootRank }
+        if lhsScore.hasCaptureDate != rhsScore.hasCaptureDate { return lhsScore.hasCaptureDate }
         if lhsScore.explicitCopyMarkerRank != rhsScore.explicitCopyMarkerRank {
             return lhsScore.explicitCopyMarkerRank < rhsScore.explicitCopyMarkerRank
         }
@@ -106,6 +107,7 @@ enum CanonicalKeeperPolicy {
             resourcesByKey: resourcesByKey
         )
         if preferredScore.rootRank != candidateScore.rootRank { return .protectedOrPreferredRoot }
+        if preferredScore.hasCaptureDate != candidateScore.hasCaptureDate { return .strongerCaptureEvidence }
         if preferredScore.explicitCopyMarkerRank != candidateScore.explicitCopyMarkerRank {
             return .cleanerFilename
         }
@@ -209,6 +211,10 @@ enum CanonicalKeeperPolicy {
         let addedAt: Date?
         let captureRank: Int
         let pathDepth: Int
+
+        /// Identical bytes can still differ in this: Google Takeout keeps the date in a separate
+        /// file beside only some of the copies.
+        var hasCaptureDate: Bool { captureRank <= 2 }
     }
 
     private struct OccurrenceScore {

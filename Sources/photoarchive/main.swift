@@ -285,7 +285,7 @@ struct PhotoArchiveCLI {
                 let pixelWidth: Int
                 let pixelHeight: Int
                 let duration: Double?
-                let advice: VideoAdvice?
+                let advice: KeepAdvice?
                 let files: [String]
             }
             let groupID: String

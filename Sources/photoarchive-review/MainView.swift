@@ -1,6 +1,11 @@
 import PhotoArchiveCore
 import SwiftUI
 
+/// The lists the left and right arrow keys move between.
+enum Pane: Hashable {
+    case sidebar, groups
+}
+
 struct MainView: View {
     enum Screen: Hashable {
         case review(ReviewCategory)
@@ -10,6 +15,7 @@ struct MainView: View {
 
     @Environment(AppModel.self) private var model
     @State private var screen: Screen? = .review(.duplicates)
+    @FocusState private var pane: Pane?
 
     var body: some View {
         @Bindable var model = model
@@ -22,14 +28,20 @@ struct MainView: View {
                             .tag(Screen.review(category))
                     }
                 }
-                Section("관리") {
-                    Label("보관 상태", systemImage: "checkmark.shield")
+                Section {
+                    Label("파일 상태", systemImage: "checkmark.shield")
                         .badge(model.findings.count)
                         .tag(Screen.condition)
-                    Label("폴더", systemImage: "folder")
+                    Label("폴더 관리", systemImage: "folder")
                         .badge(model.roots.count)
                         .tag(Screen.folders)
                 }
+            }
+            .focused($pane, equals: .sidebar)
+            .onKeyPress(.rightArrow) {
+                guard case let .review(category) = screen, model.groups[category]?.isEmpty == false else { return .ignored }
+                pane = .groups
+                return .handled
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 300)
             .safeAreaInset(edge: .bottom) { ActivityStatus() }
@@ -41,12 +53,12 @@ struct MainView: View {
                         ContentUnavailableView {
                             Label("폴더를 추가해 시작하세요", systemImage: "folder.badge.plus")
                         } description: {
-                            Text("사진과 동영상이 있는 폴더를 고르면 겹치는 파일을 찾아 줍니다. 검사만으로는 파일이 바뀌지 않습니다.")
+                            Text("검사만으로는 파일이 바뀌지 않습니다.")
                         } actions: {
-                            Button("폴더 화면 열기") { screen = .folders }
+                            Button("폴더 관리 열기") { screen = .folders }
                         }
                     } else {
-                        ReviewView(category: category).id(category)
+                        ReviewView(category: category, pane: $pane).id(category)
                     }
                 case .condition: ConditionView()
                 case .folders: FoldersView()
@@ -55,7 +67,7 @@ struct MainView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button("폴더 검사", systemImage: "arrow.clockwise") { model.scan() }
-                        .help("추가한 폴더에서 바뀐 내용을 다시 찾습니다")
+                        .help("바뀐 파일을 다시 찾습니다")
                         .disabled(!model.canScan)
                 }
             }
@@ -90,7 +102,7 @@ struct MainView: View {
         let size = summary.totalBytes.formatted(.byteCount(style: .file))
         let base = "파일 \(summary.resourceCount)개(\(size))를 \(AppModel.destinationPhrase(summary)) 옮깁니다."
         return pending.category.isSimilar
-            ? base + " 남는 파일과 비슷하지만 똑같지는 않으니, 필요한 파일이 없는지 확인하세요."
+            ? base + " 남는 파일과 똑같지는 않습니다."
             : base + " 묶음마다 똑같은 파일이 남습니다."
     }
 }

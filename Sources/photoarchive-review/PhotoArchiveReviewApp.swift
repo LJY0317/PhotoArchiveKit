@@ -72,7 +72,7 @@ struct SettingsView: View {
                 }
             } label: {
                 Text("저장된 비교 결과")
-                Text("비워도 사진과 동영상은 그대로입니다. 다음에 비슷한 파일을 찾을 때 다시 분석합니다.")
+                Text("비우면 다음에 찾을 때 다시 분석합니다.")
             }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
         }
@@ -92,6 +92,7 @@ struct SettingsView: View {
         do {
             try PhotoArchiveSettingsStore.save(next)
             settings = next
+            model.movesToTrash = destination.kind == .systemTrash
             errorMessage = nil
         } catch {
             errorMessage = UserMessage.text(for: error)
